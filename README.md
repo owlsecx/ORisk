@@ -19,8 +19,7 @@ Scan · Monitor · Analyze · Whitelist · Quarantine · Forensics · Export</p>
 
 ---
 
-> ⚠️ **AUTHORISED USE ONLY.** Use ORisk only on systems you own or are authorised
-> to protect. Quarantine blocks devices via udev rules — review before enabling.
+> ⚠️ **AUTHORISED USE ONLY** — Use ORisk only on systems you own or are authorised to protect. Quarantine blocks devices via udev rules — review before enabling. Unauthorised use is illegal.
 
 ## 📌 Overview
 
@@ -60,6 +59,14 @@ as well as on a workstation.
 - Desktop **notifications** and configurable **alert hooks**
 - **Multi-profile** (server / workstation / kiosk); **HTML + JSON** export
 - Full **CLI** + interactive **TUI** menu
+
+## ⚙️ Requirements
+
+- **Linux**
+- Prebuilt binary: nothing else needed
+- From source: Python 3.8+, standard library only
+- Optional (`pip install .[full]`): `PyYAML`, `dbus-python`
+- System tools: `udevadm` and `notify-send` (optional, for USB monitoring and desktop alerts)
 
 ## 📥 Install
 
