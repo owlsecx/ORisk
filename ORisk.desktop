@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ORisk
+GenericName=USB Guardian
+Comment=USB threat protection & forensics — BadUSB/HID detection, real-time monitor, udev quarantine, forensic dumps, SQLite audit log, threat-intel, HTML/JSON export
+Exec=x-terminal-emulator -e bash -c "sudo ORisk; echo; read -n1 -r -p 'Press any key to close...'"
+Icon=/usr/share/icons/Owl.png
+Terminal=false
+Categories=Security;System;Hardware;
+Keywords=ORisk;owlsec;usb;badusb;hid;quarantine;forensics;udev;
+StartupNotify=true

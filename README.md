@@ -1,91 +1,104 @@
-# 🦉 ORisk
+<h1 align="center">🦉 ORisk</h1>
+
+<p align="center"><b>USB Guardian — Professional Edition</b><br/>
+Scan · Monitor · Analyze · Whitelist · Quarantine · Forensics · Export</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Platform-Linux-0a0c10?style=flat-square"/>
-  <img src="https://img.shields.io/badge/Category-OForensics-blue?style=flat-square"/>
-  <img src="https://img.shields.io/badge/License-Source_by_2027-red?style=flat-square"/>
-  <img src="https://img.shields.io/badge/Part%20of-OwlSec%20Toolkit-7b5ea7?style=flat-square"/>
-  <img src="https://img.shields.io/badge/Version-1.0-cyan?style=flat-square"/>
+  <img src="https://img.shields.io/badge/Platform-Linux-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Category-USB%20Security-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/License-GPL--3.0-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Python-3.8%2B-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/OwlSec-Toolkit-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Version-1.0-0a0a0a?style=flat-square&labelColor=b30000"/>
 </p>
 
-> **ORisk** — USB device threat analysis and forensics: BadUSB/HID detection, risk scoring, quarantine and audit
+<p align="center">
+  <a href="https://github.com/owlsecx/ORisk/releases/tag/v1.0"><b>⬇️ Download v1.0</b></a> ·
+  <a href="https://owlsec.org"><b>owlsec.org</b></a>
+</p>
 
 ---
 
-> ⚠️ **AUTHORISED USE ONLY** — Use only on systems you own or have explicit written permission to test. Unauthorised use is illegal.
-
----
+> ⚠️ **AUTHORISED USE ONLY.** Use ORisk only on systems you own or are authorised
+> to protect. Quarantine blocks devices via udev rules — review before enabling.
 
 ## 📌 Overview
 
-ORisk is a USB threat-detection and monitoring tool (USB Guardian). It scans connected USB devices for threats such as BadUSB and HID emulation, monitors for new devices in real time, and supports whitelisting, quarantine, forensic dumps and reporting. Device fingerprints and audit history are stored in a persistent database.
+> 🔓 Fully open source (GNU GPL-3.0) · standard-library core; PyYAML and dbus are optional.
 
----
+ORisk ("USB Guardian") is a USB **threat-protection and forensics** tool for
+Linux. It performs **deep device analysis** — BadUSB / HID emulation, spoofed
+VID:PID, suspicious manufacturers and device-class red flags — and scores each
+device's risk. It can **monitor** in real time (inotify with a polling fallback),
+**quarantine** a device by writing a udev block rule (with auto-undo), take a
+**forensic dump** (device tree, interfaces, endpoints), and keep a full **audit
+log** with SHA-256 device fingerprints in a persistent **SQLite** database. It
+ships a local **threat-intelligence feed** with a built-in blocklist, sends
+desktop **notifications** (libnotify / dbus), runs configurable **alert hooks**,
+supports **multi-profile** operation (server / workstation / kiosk), and exports
+**HTML + JSON** reports. Full **CLI** plus an interactive **TUI** menu.
+
+## 💭 Why I built this
+
+USB is still one of the easiest physical attack surfaces: a "keyboard" that types
+a payload, a flash drive that enumerates as a network adapter to hijack DNS, a
+cable with spoofed IDs. Most desktops happily trust all of it. I wanted one
+offline guardian that fingerprints every device, scores the BadUSB/HID red flags,
+can block a rogue device with a udev rule on the spot, and keeps a tamper-evident
+SQLite audit trail — with notifications and hooks so it works headless on a server
+as well as on a workstation.
 
 ## ✨ Features
 
-- Deep USB threat analysis (BadUSB, HID emulation, spoofed VID/PID)
-- Real-time monitoring with a configurable polling interval
-- Device quarantine via udev rules plus whitelist/blocklist management
-- Forensic dump of device tree, interfaces and endpoints
-- SQLite-backed audit log with SHA-256 device fingerprints
-- HTML and JSON export, multi-profile support and an offline self-test
+- **Deep analysis** — BadUSB, HID emulation, spoofed VID:PID, suspicious vendors, class red flags
+- **Risk dashboard** — colour-coded per-device score
+- **Real-time monitoring** (inotify, polling fallback)
+- **Quarantine** via udev rules with auto-undo
+- **Forensic dump** — device tree, interfaces, endpoints
+- **SQLite** audit log with SHA-256 device fingerprints
+- **Threat-intel feed** (local YAML + built-in blocklist); whitelist / blocklist management
+- Desktop **notifications** and configurable **alert hooks**
+- **Multi-profile** (server / workstation / kiosk); **HTML + JSON** export
+- Full **CLI** + interactive **TUI** menu
 
----
+## 📥 Install
 
-## ⚙️ Requirements
-
-- **Linux**
-- **No Python installation needed** — runs as a standalone executable
-
----
+```bash
+git clone https://github.com/owlsecx/ORisk.git
+cd ORisk
+pip install .          # stdlib core
+pip install '.[full]'  # + PyYAML, dbus-python (feed files & notifications)
+# or: sudo python3 -m orisk
+```
 
 ## 🚀 Usage
 
 ```bash
-./ORisk --scan
-./ORisk --monitor -n 10
-./ORisk --export-html report.html
-./ORisk --help
+ORisk                                    # interactive menu
+sudo ORisk --scan                        # scan connected USB devices
+sudo ORisk --monitor                     # real-time monitoring
+sudo ORisk --forensic <device>           # forensic dump of a device
+sudo ORisk --quarantine --add <VID:PID>  # block a device via udev
+ORisk --blocklist --add <VID:PID> --desc "..." --severity high
+ORisk --history            # audit history
+ORisk --stats              # dashboard
+ORisk --export-html out.html
+ORisk --test               # detection self-test
 ```
 
----
+## 🗂️ Project layout
+
+A Python package (`orisk/`): `colour_design_system`, `deps` (PyYAML / dbus),
+`constants`, `banner`, `logging_setup`, `privilege`, `proc_lock`, `risk_display`,
+`fingerprint`, `models`, `database`, `threat_intel`, `device_map`, `config`,
+`notifications`, `hooks`, `sysfs`, `quarantine`, `forensics`, `scanner`,
+`risk_engine`, `display`, `guardian` (core orchestrator), `menu`, `help_text`,
+`cli_args`, `cli` and `entry_point`.
 
 ## 📦 Part of OwlSec Toolkit
 
-This tool is part of the **OwlSec** suite — a collection of 275+ security and privacy tools.
-
-🔗 [owlsec.org](https://owlsec.org)
-
----
+275+ original security and privacy tools — [owlsec.org](https://owlsec.org).
 
 ## ©️ License
 
-© 2026 Owlsec LLC. All rights reserved — source will be published by 1 January 2027.
-
-*Tools are distributed as pre-built executables until their source is published, by 1 January 2027 at the latest.*
-
----
-
-## 🔍 Verification & Transparency
-
-This tool is a pre-built executable until its source is published. These files let you see exactly what is inside it,
-without the source:
-
-- [`SBOM.cdx.json`](SBOM.cdx.json) — CycloneDX inventory: SHA-256 of this
-  binary, bundled CPython version, and every bundled library with its exact
-  version and license. Feed it to Grype, Trivy or Dependency-Track to audit
-  our dependencies for CVEs yourself.
-- [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) — the full license text
-  of every third-party component, extracted from this binary.
-
-**No telemetry, no analytics, no licence check-in.** This tool does not phone
-home. Verify that claim yourself:
-
-```bash
-sudo strace -f -e trace=network ./ORisk --help   # watch every network call
-firejail --net=none ./ORisk --help               # deny the network entirely
-```
-
-Release signing, GPL compliance and vulnerability reporting:
-[**TRUST.md**](https://github.com/owlsecx/owl-os/blob/main/TRUST.md)
+© 2026 Khaled.s.Haddad / Owlsec LLC — [GNU GPL-3.0](LICENSE).
