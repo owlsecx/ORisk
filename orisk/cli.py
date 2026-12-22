@@ -67,7 +67,7 @@ def run_self_test() -> int:
         fp2 = device_fingerprint(benign.to_dict())
         check("Device fingerprint deterministic", fp1 == fp2 and len(fp1) > 0)
     except Exception as e:
-        err(f"Self-test crashed: {e}")
+        fail(f"Self-test crashed: {e}")
         failed += 1
     finally:
         try:
