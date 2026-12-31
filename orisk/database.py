@@ -40,8 +40,7 @@ class Database:
         description TEXT,
         risk_level  TEXT,
         risk_score  INTEGER,
-        raw_json    TEXT,
-        FOREIGN KEY(fingerprint) REFERENCES devices(fingerprint)
+        raw_json    TEXT
     );
 
     CREATE TABLE IF NOT EXISTS scans (
@@ -96,7 +95,8 @@ class Database:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
+        # events of a device that was never scanned are kept too
+        self._conn.execute("PRAGMA foreign_keys=OFF")
 
     def _migrate(self) -> None:
         with self._lock:
@@ -109,7 +109,7 @@ class Database:
             try:
                 yield self._conn
                 self._conn.execute("COMMIT")
-            except Exception:
+            except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
 

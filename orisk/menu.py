@@ -4,11 +4,11 @@ from datetime import datetime
 import sys
 
 from .banner import banner
-from .colour_design_system import C, color, cprint, hline, term_width
+from .colour_design_system import C, cell, color, hline
 from .constants import WEBSITE
 from .guardian import ORiskGuardian
 from .help_text import _show_help
-from .privilege import require_root
+from .privilege import is_root
 from .risk_display import clear_screen, fail, ok, pause, print_header
 
 # ═══════════════════════════════════════════════════════════════
@@ -31,7 +31,7 @@ def interactive_menu() -> None:
         ("9",  "green",  "Known Devices DB",        "Browse device database"),
         ("10", "green",  "Statistics",              "ORisk analytics & summary"),
         ("11", "green",  "Export Last Scan — JSON", "Save results to JSON"),
-        ("12", "green",  "Export Report — HTML",    "Generate HTML threat report"),
+        ("12", "green",  "Export Report — HTML",    "One self-contained page"),
         ("13", "green",  "Forensic Dump",           "Deep device forensics"),
         ("14", "green",  "Quarantine — View",       "Show quarantined devices"),
         ("15", "green",  "Quarantine — Add",        "Block device via udev"),
@@ -48,25 +48,8 @@ def interactive_menu() -> None:
         clear_screen()
         banner(compact=False)
 
-        cols  = min(term_width(), 80)
-        half  = (len(MENU) + 1) // 2
-
-        for i in range(half):
-            left  = MENU[i]    if i < len(MENU) else None
-            right = MENU[i+half] if i+half < len(MENU) else None
-
-            def fmt_item(item):
-                if not item:
-                    return " " * 38
-                num, clr_k, name, desc = item
-                key_str  = color(f"  [{num}]", CLR_MAP.get(clr_k, C.WHITE))
-                name_str = color(f"  {name:<22}", C.WHITE)
-                desc_str = color(f"─ {desc}", C.DIM) if desc else ""
-                return f"{key_str}{name_str}{desc_str}"
-
-            left_str  = fmt_item(left)
-            right_str = fmt_item(right) if right else ""
-            print(left_str)
+        for num, tone, name, desc in MENU:
+            print("  " + cell(f"[{num}]", 6, CLR_MAP[tone]) + cell(name, 26, C.WHITE) + (color(f"─ {desc}", C.DIM) if desc else ""))
 
         print()
         hline()
@@ -89,14 +72,11 @@ def interactive_menu() -> None:
 
         elif choice == "2":
             clear_screen()
-            print_header("Real-Time USB Monitor")
             raw = input(color(
-                f"  [»] Polling interval in seconds "
+                f"  [»] Also look every … seconds "
                 f"[default: {guardian.cfg.get('monitor_interval',10)}]: ", C.CYAN
             )).strip()
-            interval = int(raw) if raw.isdigit() and int(raw) > 0 \
-                else guardian.cfg.get("monitor_interval", 10)
-            guardian.monitor(interval=interval)
+            guardian.monitor(int(raw) if raw.isdigit() else 0)
             pause()
 
         elif choice == "3":
@@ -169,31 +149,23 @@ def interactive_menu() -> None:
 
         elif choice == "14":
             clear_screen()
-            print_header("Quarantine — Active Entries")
-            qlist = guardian.quarantine.list_quarantined()
-            if not qlist:
-                cprint("  No devices quarantined.", C.DIM)
-            else:
-                for vp, info_d in qlist.items():
-                    print(
-                        f"  {color(vp, C.CYAN):<16}"
-                        f"  {color(info_d.get('description','')[:30], C.WHITE)}"
-                        f"  {color(info_d.get('added_at','')[:19], C.DIM)}"
-                    )
+            guardian.quarantine_show()
             pause()
 
         elif choice == "15":
             clear_screen()
-            require_root("quarantine")
-            vidpid = input(color("  [»] VID:PID to quarantine: ", C.CYAN)).strip()
-            desc   = input(color("  [»] Description: ", C.CYAN)).strip()
-            reason = input(color("  [»] Reason: ", C.CYAN)).strip()
-            guardian.quarantine.add(vidpid, desc, reason)
+            if not is_root():
+                fail("Quarantine requires root: start with sudo ORisk")
+            else:
+                vidpid = input(color("  [»] VID:PID to quarantine: ", C.CYAN)).strip()
+                desc   = input(color("  [»] Description: ", C.CYAN)).strip()
+                reason = input(color("  [»] Reason: ", C.CYAN)).strip()
+                guardian.quarantine_add(vidpid, desc, reason)
             pause()
 
         elif choice == "16":
             clear_screen()
-            require_root("quarantine removal")
+            guardian.quarantine_show()
             vidpid = input(color("  [»] VID:PID to release: ", C.CYAN)).strip()
             guardian.quarantine.remove(vidpid)
             pause()

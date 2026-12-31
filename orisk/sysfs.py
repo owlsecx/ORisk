@@ -1,29 +1,26 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List
-import re
+from typing import Any, Dict, List
+# Sysfs reader
 
-# ═══════════════════════════════════════════════════════════════
-# Sysfs interface reader
-# ═══════════════════════════════════════════════════════════════
-
-
-def _read_sysfs_interfaces(dev_path: Path) -> List[dict]:
-    """Read interface-level class info from sysfs for composite device detection."""
-    ifaces = []
+def read_attr(path: Path) -> str:
+    """"" if the device does not say it"""
     try:
-        for entry in sorted(dev_path.parent.iterdir()):
-            if not re.match(r"\d+-[\d.]+:\d+\.\d+", entry.name):
-                continue
-            if not entry.is_dir():
-                continue
-            iface = {}
-            for attr in ("bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol"):
-                p = entry / attr
-                iface[attr] = p.read_text().strip() if p.exists() else "??"
-            iface["name"] = entry.name
-            ifaces.append(iface)
-    except Exception:
-        pass
+        return path.read_text(encoding="utf-8", errors="replace").strip("\0\n ")
+    except OSError:
+        return ""
+
+def _read_sysfs_interfaces(dev_path: Path) -> List[Dict[str, Any]]:
+    """The interfaces of this device, with their endpoints."""
+    ifaces = []
+    for entry in sorted(dev_path.glob(f"{dev_path.name}:*")):
+        iface: Dict[str, Any] = {"name": entry.name}
+        for attr in ("bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol"):
+            iface[attr] = read_attr(entry / attr).lower()
+        driver = entry / "driver"
+        iface["driver"] = driver.resolve().name if driver.is_symlink() or driver.exists() else ""
+        iface["endpoints"] = [{"address": read_attr(ep / "bEndpointAddress"), "type": read_attr(ep / "type"), "direction": read_attr(ep / "direction"), "max_packet": read_attr(ep / "wMaxPacketSize")}
+                              for ep in sorted(entry.glob("ep_*"))]
+        ifaces.append(iface)
     return ifaces

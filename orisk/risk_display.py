@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import os
+import sys
 
 from .colour_design_system import C, color, cprint, hline
 
@@ -54,16 +54,14 @@ def ok(msg: str) -> None:
     cprint(f"  [✔] {msg}", C.GREEN)
 
 def fail(msg: str) -> None:
-    cprint(f"  [✘] {msg}", C.RED)
+    print(color(f"  [✘] {msg}", C.RED), file=sys.stderr)
 
 def warn(msg: str) -> None:
     cprint(f"  [~] {msg}", C.YELLOW)
 
 def pause() -> None:
-    try:
-        input(color("\n  [↩] Press Enter to continue...", C.YELLOW))
-    except (EOFError, KeyboardInterrupt):
-        pass
+    input(color("\n  [↩] Press Enter to continue...", C.YELLOW))
 
 def clear_screen() -> None:
-    os.system("clear")
+    if sys.stdout.isatty():
+        print("\033[H\033[2J\033[3J", end="", flush=True)

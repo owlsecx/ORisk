@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import logging.handlers
+import os
 import sys
 import time
 
@@ -19,8 +20,9 @@ def setup_logging(verbose: bool = False) -> logging.Logger:
     logger.handlers.clear()
 
     # File handler (rotating)
+    os.close(os.open(LOG_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600))
     fh = logging.handlers.RotatingFileHandler(
-        LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8"
+        LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8", errors="replace"
     )
     fh.setLevel(logging.DEBUG)
     fh.setFormatter(logging.Formatter(

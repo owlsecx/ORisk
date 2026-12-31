@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import os
 import shlex
-import subprocess
 
 from .logging_setup import log, stamp
 from .models import RiskResult, USBDevice
+from .risk_display import warn
+from .runner import clean_env, launch
 
 # ═══════════════════════════════════════════════════════════════
 # Hook execution
@@ -15,7 +15,7 @@ from .models import RiskResult, USBDevice
 def run_hook(hook_cmd: str, device: USBDevice, risk: RiskResult) -> None:
     if not hook_cmd.strip():
         return
-    env = os.environ.copy()
+    env = clean_env()
     env.update({
         "ORISK_VID":         device.vid,
         "ORISK_PID":         device.pid,
@@ -29,10 +29,8 @@ def run_hook(hook_cmd: str, device: USBDevice, risk: RiskResult) -> None:
         "ORISK_TIMESTAMP":   stamp(),
     })
     try:
-        proc = subprocess.Popen(
-            shlex.split(hook_cmd), env=env,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        log.info(f"Hook launched PID={proc.pid} cmd={hook_cmd!r}")
-    except Exception as e:
+        number = launch(shlex.split(hook_cmd), {k: v.replace("\0", "") for k, v in env.items()})
+        log.info(f"Hook launched PID={number} cmd={hook_cmd!r}")
+    except (OSError, ValueError) as e:
         log.warning(f"Hook failed: {e}")
+        warn(f"Hook '{hook_cmd}' did not start: {e}")

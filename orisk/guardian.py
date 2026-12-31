@@ -2,21 +2,19 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import List, Tuple
+from typing import Any, Dict, List, Optional
 import json
 import os
 import platform
 import pwd
-import re
 import shutil
 import socket
-import subprocess
 import sys
 import time
 
-from .colour_design_system import C, color, cprint, hline
-from .config import load_config, save_config
-from .constants import AUTHOR, DB_FILE, EXPORT_DIR, VERSION, WEBSITE
+from .colour_design_system import C, cell, color, cprint, hline, plain
+from .config import fits, load_config, save_config
+from .constants import DB_FILE, SYS_USB, VERSION
 from .database import Database
 from .device_map import USB_CLASS_MAP
 from .display import DisplayEngine
@@ -25,14 +23,17 @@ from .hooks import run_hook
 from .logging_setup import elapsed, setup_logging, stamp
 from .models import RiskResult, USBDevice
 from .notifications import notify_desktop, notify_sound
+from .page import scan_page
 from .privilege import is_root
+from .proc_lock import single_instance
 from .quarantine import QuarantineManager
 from .risk_display import RISK_COLORS, alert, fail, info, ok, print_header, risk_badge, section, warn
-from .risk_engine import RiskEngine
-from .scanner import USBScanner
-from .threat_intel import BUILTIN_BLOCKLIST
-
-# ═══════════════════════════════════════════════════════════════
+from .risk_engine import RiskEngine, functions
+from .runner import clean_env, run
+from .scanner import ScanError, USBScanner
+from .threat_intel import BUILTIN_BLOCKLIST, SEVERITIES, VIDPID
+from .uevents import PlugEvents
+from .undo import keep_or_undo
 # Guardian — core orchestrator
 # ═══════════════════════════════════════════════════════════════
 
@@ -44,39 +45,80 @@ class ORiskGuardian:
         self.log      = setup_logging(verbose)
         self.db       = Database(DB_FILE)
         self.cfg      = load_config()
+        if profile:
+            self.cfg["profile"] = profile
         self.scanner  = USBScanner(self.log)
         self.risk_eng = RiskEngine(self.db, self.cfg, self.log)
         self.display  = DisplayEngine()
         self.forensic = ForensicDump()
         self.quarantine = QuarantineManager()
+        for problem in self.risk_eng.problems:
+            warn(problem)
 
-        if profile:
-            self.cfg["profile"] = profile
+    def _devices(self) -> Optional[List[USBDevice]]:
+        """None (and a word) if they cannot be listed."""
+        try:
+            return self.scanner.scan()
+        except ScanError as e:
+            fail(f"USB devices cannot be listed: {e}")
+            return None
 
-        # Seed blocklist from DB (in case user added custom entries)
-        self._init_db_blocklist()
+    @staticmethod
+    def _checked(vidpid: str) -> str:
+        """"" (and a word) if it is no VID:PID"""
+        vidpid = vidpid.strip().upper()
+        if VIDPID.fullmatch(vidpid):
+            return vidpid
+        fail(f"Invalid format: {plain(vidpid)}  (expected XXXX:XXXX)")
+        return ""
 
-    # ── Init / Seed ───────────────────────────────────────────────────────────
-    def _init_db_blocklist(self) -> None:
+    def _remember(self, device: USBDevice, risk: RiskResult) -> Dict[str, Any]:
+        """Keep the device in the database; what a report says about it."""
+        data = {**device.to_dict(), "vidpid": device.vidpid(), "functions": sorted(functions(device)), "risk_level": risk.level, "risk_score": risk.score,
+                "reasons": risk.reasons, "mitigations": risk.mitigations}
         with self.db.tx() as conn:
-            for vidpid, (desc, sev) in BUILTIN_BLOCKLIST.items():
-                conn.execute(
-                    "INSERT OR IGNORE INTO blocklist(vidpid,description,severity,source,added_at) "
-                    "VALUES(?,?,?,'builtin',?)",
-                    (vidpid, desc, sev, stamp()),
-                )
+            conn.execute(
+                "INSERT INTO devices(fingerprint,vidpid,description,manufacturer,serial,first_seen,last_seen,seen_count,risk_level,risk_score,raw_json) "
+                "VALUES(?,?,?,?,?,?,?,1,?,?,?) ON CONFLICT(fingerprint) DO UPDATE SET last_seen=excluded.last_seen, seen_count=seen_count+1, "
+                "risk_level=excluded.risk_level, risk_score=excluded.risk_score, raw_json=excluded.raw_json",
+                (device.fingerprint, device.vidpid(), device.description, device.manufacturer, device.serial, stamp(), stamp(), risk.level, risk.score, json.dumps(data)))
+        return data
+
+    def _event(self, kind: str, device: USBDevice, risk: Optional[RiskResult] = None) -> None:
+        with self.db.tx() as conn:
+            conn.execute("INSERT INTO events(timestamp,event_type,fingerprint,vidpid,description,risk_level,risk_score) VALUES(?,?,?,?,?,?,?)",
+                         (stamp(), kind, device.fingerprint, device.vidpid(), device.description, risk.level if risk else None, risk.score if risk else None))
+            conn.execute("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ?", (self.cfg["max_history_events"],))
+
+    def _react(self, device: USBDevice, risk: RiskResult) -> None:
+        """Notification, sound, hook and quarantine for dangerous devices."""
+        if risk.level not in ("CRITICAL", "HIGH"):
+            return
+        self.log.warning(f"{risk.level}: {device.vidpid()} {plain(device.description)} score={risk.score}")
+        if self.cfg["notify_desktop"]:
+            notify_desktop(f"{risk.level} USB risk: {device.description}", f"VID:PID {device.vidpid()} — Score {risk.score}/100", "critical" if risk.level == "CRITICAL" else "normal")
+        hook = self.cfg["hook_on_critical" if risk.level == "CRITICAL" else "hook_on_high"]
+        if hook:
+            run_hook(hook, device, risk)
+        if risk.level == "CRITICAL":
+            if self.cfg["alert_sound"]:
+                notify_sound()
+            if self.cfg["auto_quarantine"]:
+                if is_root():
+                    self.quarantine.add(device.vidpid(), device.description, "auto-quarantine")
+                else:
+                    warn("auto_quarantine needs root: the device stays active")
 
     # ── Whitelist helpers ────────────────────────────────────────────────────
     def _get_whitelist(self) -> dict:
         rows = self.db.fetchall("SELECT vidpid, label, added_at, notes FROM whitelist")
         return {r["vidpid"]: dict(r) for r in rows}
 
-    def whitelist_add(self, vidpid: str, label: str = "", notes: str = "") -> None:
+    def whitelist_add(self, vidpid: str, label: str = "", notes: str = "") -> bool:
         print_header("Whitelist — Add Device")
-        vidpid = vidpid.strip().upper()
-        if not re.match(r"^[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}$", vidpid):
-            fail(f"Invalid format: {vidpid}  (expected XXXX:XXXX)")
-            return
+        vidpid = self._checked(vidpid)
+        if not vidpid:
+            return False
         user = pwd.getpwuid(os.getuid()).pw_name
         with self.db.tx() as conn:
             conn.execute(
@@ -85,24 +127,27 @@ class ORiskGuardian:
             )
         section("Added to Whitelist")
         print(f"    {color('[✔] VID:PID :', C.GREEN + C.BOLD)} {color(vidpid, C.CYAN)}")
-        print(f"    {color('Label      :', C.CYAN)} {color(label or 'user-trusted', C.WHITE)}")
+        print(f"    {color('Label      :', C.CYAN)} {color(plain(label or 'user-trusted'), C.WHITE)}")
         if notes:
-            print(f"    {color('Notes      :', C.CYAN)} {color(notes, C.DIM)}")
+            print(f"    {color('Notes      :', C.CYAN)} {color(plain(notes), C.DIM)}")
         print(f"    {color('Added at   :', C.CYAN)} {color(stamp(), C.DIM)}")
         print()
+        info("It counts for every device with this ID, and an ID can be copied.")
         self.log.info(f"WHITELIST ADD: {vidpid} label={label!r}")
+        return True
 
-    def whitelist_remove(self, vidpid: str) -> None:
+    def whitelist_remove(self, vidpid: str) -> bool:
         print_header("Whitelist — Remove Device")
-        vidpid = vidpid.strip().upper()
+        vidpid = plain(vidpid.strip().upper())
         r = self.db.fetchone("SELECT * FROM whitelist WHERE vidpid=?", (vidpid,))
         if not r:
             fail(f"{vidpid} not found in whitelist.")
-            return
+            return False
         self.db.execute("DELETE FROM whitelist WHERE vidpid=?", (vidpid,))
         ok(f"Removed {vidpid} from whitelist.")
         self.log.info(f"WHITELIST REMOVE: {vidpid}")
         print()
+        return True
 
     def whitelist_show(self) -> None:
         print_header("Trusted Device Whitelist")
@@ -120,7 +165,7 @@ class ORiskGuardian:
         cprint("  " + "─" * 78, C.DIM)
         for r in rows:
             vidpid_s   = f"{r['vidpid']:<14}"
-            label_s    = f"{(r['label'] or '')[:24]:<26}"
+            label_s    = f"{plain(r['label'] or '')[:24]:<26}"
             added_by_s = f"{(r['added_by'] or '')[:12]:<14}"
             added_at_s = f"{(r['added_at'] or '')[:19]:<22}"
             print(
@@ -128,272 +173,89 @@ class ORiskGuardian:
                 f"{color(label_s, C.WHITE)}"
                 f"{color(added_by_s, C.DIM)}"
                 f"{color(added_at_s, C.DIM)}"
-                f"{color((r['notes'] or '')[:30], C.DIM)}"
+                f"{color(plain(r['notes'] or ''), C.DIM)}"
             )
         print()
 
-    # ── Scan ─────────────────────────────────────────────────────────────────
-    def scan(self, export_path: str = "") -> List[Tuple[USBDevice, RiskResult]]:
+    # ── Scan ──
+    def scan(self, export_path: str = "") -> int:
+        """0 nothing dangerous, 1 failed, 3 HIGH or CRITICAL devices"""
         print_header("USB Device Scan")
         info(f"Platform : {platform.system()} {platform.release()}")
         info(f"Time     : {stamp()}")
-        info(f"Profile  : {self.cfg.get('profile','workstation')}")
-        print()
-
+        info(f"Profile  : {self.cfg['profile']}")
         t0 = time.monotonic()
-        devices = self.scanner.scan()
+        devices = self._devices()
+        if devices is None:
+            return 1
+        ok(f"Found {len(devices)} USB device(s) besides hubs")
         whitelist = self._get_whitelist()
-
-        if not devices:
-            fail("No USB devices detected.")
-            print()
-            warn("Troubleshooting tips:")
-            for tip in [
-                "Connect a USB device (flash drive, keyboard, etc.)",
-                "Verify with: lsusb",
-                "Run with root: sudo orisk --scan",
-                "Test detection: sudo orisk --test",
-            ]:
-                cprint(f"  │  • {tip}", C.WHITE)
-            print()
-            return []
-
-        ok(f"Found {len(devices)} USB device(s)")
-
-        results: List[Tuple[USBDevice, RiskResult]] = []
-        counters = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "TRUSTED": 0}
-        scan_devices_json = []
-
+        counters  = {k: 0 for k in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "TRUSTED")}
+        report: List[Dict[str, Any]] = []
         for i, device in enumerate(devices, 1):
             risk = self.risk_eng.analyze(device, whitelist)
-            counters[risk.level] = counters.get(risk.level, 0) + 1
-
+            counters[risk.level] += 1
             self.display.device_card(device, risk, i)
-            results.append((device, risk))
-
-            # DB upsert
-            existing = self.db.fetchone(
-                "SELECT first_seen, seen_count FROM devices WHERE fingerprint=?",
-                (device.fingerprint,)
-            )
-            with self.db.tx() as conn:
-                if existing:
-                    conn.execute(
-                        "UPDATE devices SET last_seen=?, seen_count=seen_count+1, "
-                        "risk_level=?, risk_score=?, raw_json=? WHERE fingerprint=?",
-                        (stamp(), risk.level, risk.score,
-                         json.dumps({**device.to_dict(), **risk.to_dict()}, default=str),
-                         device.fingerprint),
-                    )
-                else:
-                    conn.execute(
-                        "INSERT INTO devices(fingerprint,vidpid,description,manufacturer,"
-                        "serial,first_seen,last_seen,seen_count,risk_level,risk_score,raw_json) "
-                        "VALUES(?,?,?,?,?,?,?,1,?,?,?)",
-                        (device.fingerprint, device.vidpid(), device.description,
-                         device.manufacturer, device.serial, stamp(), stamp(),
-                         risk.level, risk.score,
-                         json.dumps({**device.to_dict(), **risk.to_dict()}, default=str)),
-                    )
-
-            scan_devices_json.append({
-                "vid": device.vid, "pid": device.pid,
-                "vidpid": device.vidpid(),
-                "description": device.description,
-                "manufacturer": device.manufacturer,
-                "serial": device.serial,
-                "fingerprint": device.fingerprint,
-                "risk_level": risk.level, "risk_score": risk.score,
-                "reasons": risk.reasons, "mitigations": risk.mitigations,
-            })
-
-            # Alert hooks
-            if risk.level == "CRITICAL":
-                hook = self.cfg.get("hook_on_critical", "")
-                if hook:
-                    run_hook(hook, device, risk)
-                if self.cfg.get("notify_desktop"):
-                    notify_desktop(
-                        f"CRITICAL USB Threat: {device.description}",
-                        f"VID:PID {device.vidpid()} — Score {risk.score}/100",
-                        "critical",
-                    )
-                if self.cfg.get("alert_sound"):
-                    notify_sound()
-                if self.cfg.get("auto_quarantine") and is_root():
-                    self.quarantine.add(
-                        device.vidpid(), device.description, "auto-quarantine:CRITICAL"
-                    )
-            elif risk.level == "HIGH":
-                hook = self.cfg.get("hook_on_high", "")
-                if hook:
-                    run_hook(hook, device, risk)
-                if self.cfg.get("notify_desktop"):
-                    notify_desktop(
-                        f"HIGH USB Risk: {device.description}",
-                        f"VID:PID {device.vidpid()} — Score {risk.score}/100",
-                        "normal",
-                    )
-
-        dur = elapsed(t0)
-        self.display.scan_summary(
-            len(devices),
-            counters["CRITICAL"], counters["HIGH"],
-            counters["MEDIUM"],   counters["LOW"],
-            counters.get("TRUSTED", 0), dur,
-        )
-
+            report.append(self._remember(device, risk))
+            self._react(device, risk)
+        self.display.scan_summary(len(devices), *counters.values(), elapsed(t0))
         if counters["CRITICAL"]:
-            alert(f"{counters['CRITICAL']} CRITICAL device(s) — immediate action required!", "HIGH")
+            alert(f"{counters['CRITICAL']} CRITICAL device(s) — look at them now.", "HIGH")
         elif counters["HIGH"]:
             alert(f"{counters['HIGH']} HIGH risk device(s) — review required.", "MED")
-
-        # Save scan record
         with self.db.tx() as conn:
-            conn.execute(
-                "INSERT INTO scans(timestamp,duration_s,total,critical,high,medium,low,trusted,raw_json) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
-                (stamp(), time.monotonic() - t0,
-                 len(devices), counters["CRITICAL"], counters["HIGH"],
-                 counters["MEDIUM"], counters["LOW"], counters.get("TRUSTED", 0),
-                 json.dumps({"devices": scan_devices_json}, default=str)),
-            )
-
-        if export_path:
-            self.export_json({"timestamp": stamp(), "devices": scan_devices_json}, export_path)
-
+            conn.execute("INSERT INTO scans(timestamp,duration_s,total,critical,high,medium,low,trusted,raw_json) VALUES(?,?,?,?,?,?,?,?,?)",
+                         (stamp(), time.monotonic() - t0, len(devices), *counters.values(), json.dumps({"devices": report})))
+            conn.execute("DELETE FROM scans WHERE id <= (SELECT MAX(id) FROM scans) - ?", (self.cfg["max_history_scans"],))
+        good = not export_path or self.export_last_scan(export_path)
         hline()
-        print()
-        return results
+        return 1 if not good else 3 if counters["CRITICAL"] or counters["HIGH"] else 0
 
-    # ── Monitor ──────────────────────────────────────────────────────────────
-    def monitor(self, interval: int = 10) -> None:
-        print_header("Real-Time USB Monitor")
-        info(f"Polling every {interval}s — Ctrl+C to stop")
-        info(f"Platform : {platform.system()} {platform.release()}")
-        print()
-        hline()
-
-        last_ids:  set = set()
-        scan_count: int = 0
-        whitelist = self._get_whitelist()
-
-        # Refresh whitelist every N scans
-        WL_REFRESH = 30
-
-        def _scan_tick() -> None:
-            nonlocal last_ids, scan_count, whitelist
-            if scan_count % WL_REFRESH == 0:
-                whitelist = self._get_whitelist()
-
-            devices = self.scanner.scan()
-            cur_ids = {d.uid() for d in devices}
-            new_ids     = cur_ids - last_ids
-            removed_ids = last_ids - cur_ids
-            ts = datetime.now().strftime("%H:%M:%S")
-
-            if new_ids or removed_ids or scan_count == 0:
-                for dev in devices:
-                    if dev.uid() in new_ids:
-                        risk  = self.risk_eng.analyze(dev, whitelist)
-                        badge = risk_badge(risk.level)
-                        print(
-                            f"\n  {color(f'[{ts}]', C.CYAN)} "
-                            f"{color('CONNECTED', C.GREEN + C.BOLD)}  "
-                            f"{badge}  {color(dev.description, C.WHITE + C.BOLD)}"
-                        )
-                        print(
-                            f"    {color('VID:PID :', C.DIM)} {color(dev.vidpid(), C.CYAN)}  "
-                            f"{color('Score:', C.DIM)} "
-                            f"{color(str(risk.score)+'/100', RISK_COLORS.get(risk.level,C.WHITE))}"
-                        )
-                        if risk.reasons:
-                            for r in risk.reasons[:4]:
-                                cprint(f"    • {r}", C.DIM)
-
-                        if risk.level in ("CRITICAL", "HIGH"):
-                            print()
-                            alert(
-                                f"Threat detected: {dev.description} — {risk.level}",
-                                "HIGH" if risk.level == "CRITICAL" else "MED",
-                            )
-                            if self.cfg.get("notify_desktop"):
-                                notify_desktop(
-                                    f"USB Threat [{risk.level}]: {dev.description}",
-                                    f"VID:PID {dev.vidpid()} — Score {risk.score}/100",
-                                    "critical",
-                                )
-                            if self.cfg.get("alert_sound"):
-                                notify_sound()
-                            hook = self.cfg.get(
-                                "hook_on_critical" if risk.level == "CRITICAL" else "hook_on_high", ""
-                            )
-                            if hook:
-                                run_hook(hook, dev, risk)
-                            if self.cfg.get("auto_quarantine") and is_root():
-                                self.quarantine.add(
-                                    dev.vidpid(), dev.description, f"auto-quarantine:{risk.level}"
-                                )
-
-                        # Log to DB
-                        with self.db.tx() as conn:
-                            conn.execute(
-                                "INSERT INTO events(timestamp,event_type,fingerprint,vidpid,"
-                                "description,risk_level,risk_score,raw_json) VALUES(?,?,?,?,?,?,?,?)",
-                                (stamp(), "connected", dev.fingerprint, dev.vidpid(),
-                                 dev.description, risk.level, risk.score,
-                                 json.dumps({**dev.to_dict(), **risk.to_dict()}, default=str)),
-                            )
-
-                for uid in removed_ids:
-                    print(
-                        f"\n  {color(f'[{ts}]', C.CYAN)} "
-                        f"{color('REMOVED', C.YELLOW + C.BOLD)}  "
-                        f"{color(uid, C.DIM)}"
-                    )
-                    with self.db.tx() as conn:
-                        conn.execute(
-                            "INSERT INTO events(timestamp,event_type,vidpid,description) "
-                            "VALUES(?,'removed',?,?)",
-                            (stamp(), uid, uid),
-                        )
-
-                if scan_count == 0 and not new_ids:
-                    if devices:
-                        print(
-                            f"  {color(f'[{ts}]', C.CYAN)} "
-                            f"{color(str(len(devices))+' device(s) already connected', C.DIM)}"
-                        )
-                        for dev in devices:
-                            risk = self.risk_eng.analyze(dev, whitelist)
-                            print(f"    {risk_badge(risk.level)}  {color(dev.description, C.WHITE)}")
-                    else:
-                        print(
-                            f"  {color(f'[{ts}]', C.CYAN)} "
-                            f"{color('No USB devices connected', C.DIM)}"
-                        )
-
-                last_ids = cur_ids
-            else:
-                sys.stdout.write(
-                    f"\r  {color('[⟳]', C.DIM)} "
-                    f"Scanning...  {color(datetime.now().strftime('%H:%M:%S'), C.DIM)}  "
-                    f"{color(str(len(devices))+' device(s)', C.DIM)}          "
-                )
-                sys.stdout.flush()
-
-            scan_count += 1
-
-        try:
-            while True:
-                _scan_tick()
-                time.sleep(interval)
-        except KeyboardInterrupt:
-            print()
-            print()
+    # ── Monitor ──
+    def monitor(self, interval: int = 0) -> int:
+        interval = interval or self.cfg["monitor_interval"]
+        with single_instance():
+            events = PlugEvents()
+            print_header("Real-Time USB Monitor")
+            info("Told by the kernel at once" + (f", and a look every {interval}s" if events.sock else f" is not possible here: looking every {interval}s"))
+            info("Ctrl+C to stop")
             hline()
-            ok("Monitoring stopped.")
-            print()
+            known = {d.uid(): d for d in self._devices() or []}
+            now   = lambda: color(f"[{datetime.now().strftime('%H:%M:%S')}]", C.CYAN)
+            print(f"  {now()} {len(known)} device(s) connected already")
+            whitelist = self._get_whitelist()
+            for dev in known.values():
+                risk = self.risk_eng.analyze(dev, whitelist)
+                print(f"    {risk_badge(risk.level)}  {color(plain(dev.description), C.WHITE)}  {color(dev.vidpid(), C.DIM)}")
+                self._remember(dev, risk)
+            try:
+                while True:
+                    events.wait(interval)
+                    try:
+                        present = {d.uid(): d for d in self.scanner.scan()}
+                    except ScanError as e:      # not the same as everything unplugged
+                        self.log.error(f"scan failed: {e}")
+                        continue
+                    whitelist = self._get_whitelist()
+                    for uid in [u for u in present if u not in known]:
+                        dev  = present[uid]
+                        risk = self.risk_eng.analyze(dev, whitelist)
+                        print(f"\n  {now()} {color('CONNECTED', C.GREEN + C.BOLD)}  {risk_badge(risk.level)}  {color(plain(dev.description), C.WHITE + C.BOLD)}")
+                        print(f"    {color('VID:PID :', C.DIM)} {color(dev.vidpid(), C.CYAN)}  {color('Score:', C.DIM)} {color(f'{risk.score}/100', RISK_COLORS[risk.level])}")
+                        for reason in risk.reasons:
+                            cprint(f"    • {plain(reason)}", C.DIM)
+                        self._remember(dev, risk)
+                        self._event("connected", dev, risk)
+                        self._react(dev, risk)
+                    for uid in [u for u in known if u not in present]:
+                        print(f"\n  {now()} {color('REMOVED', C.YELLOW + C.BOLD)}    {color(plain(known[uid].description), C.WHITE)}  {color(known[uid].vidpid(), C.DIM)}")
+                        self._event("removed", known[uid])
+                    known = present
+                    sys.stdout.flush()
+            except KeyboardInterrupt:
+                print("\n")
+                ok("Monitoring stopped.")
+        return 0
 
     # ── History ──────────────────────────────────────────────────────────────
     def show_history(self, limit: int = 20) -> None:
@@ -401,11 +263,11 @@ class ORiskGuardian:
 
         scans = self.db.fetchall(
             "SELECT timestamp,total,critical,high,medium,low,trusted,duration_s "
-            "FROM scans ORDER BY timestamp DESC LIMIT ?", (limit,)
+            "FROM scans ORDER BY id DESC LIMIT ?", (limit,)
         )
         events = self.db.fetchall(
             "SELECT timestamp,event_type,vidpid,description,risk_level,risk_score "
-            "FROM events ORDER BY timestamp DESC LIMIT ?", (limit,)
+            "FROM events ORDER BY id DESC LIMIT ?", (limit,)
         )
 
         if not scans and not events:
@@ -422,16 +284,8 @@ class ORiskGuardian:
             print(hdr)
             cprint("  " + "─" * 60, C.DIM)
             for s in scans:
-                dur = f"{s['duration_s']:.1f}s" if s['duration_s'] else "—"
-                print(
-                    f"    {color(s['timestamp'][:19], C.WHITE):<22}"
-                    f"{color(str(s['total']), C.CYAN):<8}"
-                    f"{color(str(s['critical']), C.RED   if s['critical'] else C.DIM):<7}"
-                    f"{color(str(s['high']),     C.ORANGE if s['high']     else C.DIM):<7}"
-                    f"{color(str(s['medium']),   C.YELLOW if s['medium']   else C.DIM):<7}"
-                    f"{color(str(s['low']),       C.GREEN):<7}"
-                    f"{color(dur, C.DIM)}"
-                )
+                print("    " + cell(s["timestamp"], 22, C.WHITE) + cell(s["total"], 8, C.CYAN) + cell(s["critical"], 7, C.RED if s["critical"] else C.DIM) + cell(s["high"], 7, C.ORANGE if s["high"] else C.DIM) +
+                      cell(s["medium"], 7, C.YELLOW if s["medium"] else C.DIM) + cell(s["low"], 7, C.GREEN) + color(f"{s['duration_s'] or 0:.1f}s", C.DIM))
 
         if events:
             section(f"Connect/Remove Events — {len(events)} shown")
@@ -442,20 +296,9 @@ class ORiskGuardian:
             print(hdr)
             cprint("  " + "─" * 78, C.DIM)
             for ev in events:
-                evt = ev["event_type"] or ""
-                ec  = color("CONNECTED", C.GREEN)  if evt == "connected" else \
-                      color("REMOVED",   C.YELLOW) if evt == "removed"  else \
-                      color(evt[:10].upper(), C.DIM)
-                rl_badge = risk_badge(ev["risk_level"]) if ev["risk_level"] else color("[  —  ]", C.DIM)
-                desc = (ev["description"] or "")[:25]
-                vp   = (ev["vidpid"] or "")[:13]
-                print(
-                    f"    {color(ev['timestamp'][:19], C.WHITE):<22}"
-                    f"{ec:<20}"
-                    f"{color(vp, C.CYAN):<14}"
-                    f"{color(desc, C.WHITE):<28}"
-                    f"{rl_badge}"
-                )
+                kind = ev["event_type"] or ""
+                print("    " + cell(ev["timestamp"], 22, C.WHITE) + cell(kind.upper(), 12, C.GREEN if kind == "connected" else C.YELLOW) + cell(ev["vidpid"] or "", 14, C.CYAN) +
+                      cell(ev["description"] or "", 28, C.WHITE) + (risk_badge(ev["risk_level"]) if ev["risk_level"] else ""))
         print()
 
     # ── Device database browser ───────────────────────────────────────────────
@@ -472,231 +315,133 @@ class ORiskGuardian:
             return
         section(f"{len(rows)} most recently seen devices")
         for r in rows:
-            badge = risk_badge(r["risk_level"] or "UNKNOWN")
-            print(
-                f"  {badge}  "
-                f"{color(r['vidpid'], C.CYAN):<16}"
-                f"{color((r['description'] or '')[:28], C.WHITE):<30}"
-                f"{color('×'+str(r['seen_count']), C.DIM):<8}"
-                f"{color((r['last_seen'] or '')[:10], C.DIM)}"
-            )
+            print("  " + risk_badge(r["risk_level"] or "UNKNOWN") + "  " + cell(r["vidpid"], 11, C.CYAN) + cell(r["description"] or "", 32, C.WHITE) + cell(f"×{r['seen_count']}", 7, C.DIM) +
+                  color(f"{(r['first_seen'] or '')[:10]} – {(r['last_seen'] or '')[:10]}", C.DIM))
         print()
 
     # ── Blocklist management ──────────────────────────────────────────────────
-    def blocklist_add(self, vidpid: str, description: str, severity: str = "HIGH") -> None:
+    def blocklist_add(self, vidpid: str, description: str, severity: str = "HIGH") -> bool:
         print_header("Blocklist — Add Entry")
-        vidpid = vidpid.strip().upper()
-        severity = severity.upper()
-        if not re.match(r"^[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}$", vidpid):
-            fail(f"Invalid format: {vidpid}"); return
-        if severity not in ("LOW","MEDIUM","HIGH","CRITICAL"):
-            warn(f"Unknown severity '{severity}', defaulting to HIGH.")
-            severity = "HIGH"
-        with self.db.tx() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO blocklist(vidpid,description,severity,source,added_at) "
-                "VALUES(?,?,?,'user',?)",
-                (vidpid, description, severity, stamp()),
-            )
-        ok(f"Blocked: {vidpid}  ({description}  [{severity}])")
-        self.log.info(f"BLOCKLIST ADD: {vidpid} {description} {severity}")
-        print()
+        vidpid, severity = self._checked(vidpid), severity.strip().upper()
+        if not vidpid:
+            return False
+        if severity not in SEVERITIES:
+            fail(f"Severity must be one of {', '.join(SEVERITIES)}")
+            return False
+        self._set_blocked(vidpid, description or "Custom block", severity)
+        ok(f"On the list: {vidpid}  ({plain(description)}  [{severity}])")
+        info("The list raises the risk of a device; --quarantine switches it off.")
+        self.log.info(f"BLOCKLIST ADD: {vidpid} {plain(description)} {severity}")
+        return True
 
-    def blocklist_show(self, source_filter: str = "") -> None:
+    def _set_blocked(self, vidpid: str, description: str, severity: str) -> None:
+        with self.db.tx() as conn:
+            conn.execute("INSERT OR REPLACE INTO blocklist(vidpid,description,severity,source,added_at) VALUES(?,?,?,'user',?)", (vidpid, description, severity, stamp()))
+        self.risk_eng.reload()
+
+    def blocklist_remove(self, vidpid: str) -> bool:
+        vidpid = self._checked(vidpid)
+        if not vidpid:
+            return False
+        entry = self.risk_eng.blocklist().get(vidpid)
+        if not entry:
+            fail(f"{vidpid} is not on the blocklist.")
+            return False
+        self.db.execute("DELETE FROM blocklist WHERE vidpid = ? AND source = 'user'", (vidpid,))
+        self.risk_eng.reload()
+        if vidpid in self.risk_eng.blocklist():     # built-in or in a file: remembered, or it would be back
+            self._set_blocked(vidpid, entry[0], "OFF")
+        ok(f"Removed {vidpid} from the blocklist.")
+        self.log.info(f"BLOCKLIST REMOVE: {vidpid}")
+        return True
+
+    def blocklist_show(self) -> None:
         print_header("USB Blocklist")
-        q = "SELECT vidpid,description,severity,source,added_at FROM blocklist"
-        params: tuple = ()
-        if source_filter:
-            q += " WHERE source=?"
-            params = (source_filter,)
-        q += " ORDER BY severity DESC, vidpid"
-        rows = self.db.fetchall(q, params)
-        if not rows:
-            cprint("  [✘] Blocklist is empty.", C.DIM)
-            print()
-            return
+        own  = {r["vidpid"] for r in self.db.fetchall("SELECT vidpid FROM blocklist WHERE source = 'user'")}
+        rows = sorted(self.risk_eng.blocklist().items(), key=lambda x: (SEVERITIES.index(x[1][1]), x[0]))
         section(f"Entries — {len(rows)} total")
         cprint(f"  {'VID:PID':<14}{'Severity':<12}{'Source':<10}{'Description'}", C.DIM)
         cprint("  " + "─" * 70, C.DIM)
-        for r in rows:
-            sev_col  = RISK_COLORS.get(r["severity"], C.WHITE)
-            vidpid_s = f"{r['vidpid']:<14}"
-            sev_s    = f"{r['severity']:<12}"
-            source_s = f"{(r['source'] or '')[:9]:<10}"
-            print(
-                f"  {color(vidpid_s, C.CYAN)}"
-                f"{color(sev_s, sev_col)}"
-                f"{color(source_s, C.DIM)}"
-                f"{color(r['description'] or '', C.WHITE)}"
-            )
+        for vidpid, (description, severity) in rows:
+            source = "user" if vidpid in own else "built-in" if BUILTIN_BLOCKLIST.get(vidpid) == (description, severity) else "file"
+            print("  " + cell(vidpid, 14, C.CYAN) + cell(severity, 12, RISK_COLORS[severity]) + cell(source, 10, C.DIM) + color(plain(description), C.WHITE))
         print()
 
-    # ── Forensics ─────────────────────────────────────────────────────────────
-    def forensic_device(self, vidpid: str) -> None:
-        print_header(f"Forensic Analysis — {vidpid}")
-        devices = self.scanner.scan()
-        target = [d for d in devices if d.vidpid().upper() == vidpid.upper()]
-        if not target:
+    # ── Quarantine ──
+    def quarantine_add(self, vidpid: str, description: str = "", reason: str = "") -> bool:
+        """With a way back: a quarantined keyboard cannot type any more."""
+        vidpid = self._checked(vidpid)
+        if not vidpid:
+            return False
+        for dev in self._devices() or []:
+            if dev.vidpid() == vidpid:
+                can = functions(dev)
+                warn(f"Connected now: {plain(dev.description)}" + (" — an input device; if it is yours, you cannot type afterwards" if "input" in can else ""))
+                description = description or dev.description
+        if not self.quarantine.add(vidpid, description, reason):
+            return False
+        return keep_or_undo(lambda: self.quarantine.remove(vidpid))
+
+    def quarantine_show(self) -> None:
+        print_header("Quarantine — Active Entries")
+        entries = self.quarantine.list_quarantined()
+        if not entries:
+            cprint("  No quarantined devices.", C.DIM)
+        for vidpid, e in entries.items():
+            print("  " + cell(vidpid, 14, C.CYAN) + cell(e.get("description", ""), 34, C.WHITE) + cell(e.get("added_at", ""), 22, C.DIM) + color(plain(e.get("reason", "")), C.DIM))
+
+    # ── Forensics ──
+    def forensic_device(self, vidpid: str) -> bool:
+        print_header(f"Forensic Analysis — {plain(vidpid)}")
+        vidpid  = self._checked(vidpid)
+        devices = self._devices() if vidpid else None
+        if devices is None:
+            return False
+        found = [d for d in devices if d.vidpid() == vidpid]
+        if not found:
             fail(f"Device {vidpid} not found. Is it connected?")
-            return
-        dev   = target[0]
-        dump  = self.forensic.collect(dev)
-        path  = self.forensic.save(dump)
-        section("Forensic Summary")
-        info(f"Fingerprint : {dev.fingerprint}")
-        info(f"Saved to    : {path}")
-        info(f"Interfaces  : {len(dev.interfaces)}")
-        if dev.interfaces:
-            for iface in dev.interfaces:
-                cls  = iface.get("bInterfaceClass", "?")
-                name = USB_CLASS_MAP.get(cls.lower(), "Unknown")
-                cprint(f"    {iface['name']}  Class={cls} ({name})", C.DIM)
-        print()
+            return False
+        good = True
+        for dev in found:
+            dump = self.forensic.collect(dev)
+            good = self.forensic.save(dump) is not None and good
+            section(f"{plain(dev.description)} at port {dev.port}")
+            info(f"Fingerprint : {dev.fingerprint}")
+            for i in dev.interfaces:
+                kind = USB_CLASS_MAP.get(i["bInterfaceClass"], "Unknown")
+                cprint(f"    {i['name']}  class {i['bInterfaceClass']} ({kind})  driver {i['driver'] or 'none'}  {len(i['endpoints'])} endpoint(s)", C.DIM)
+            for m in dump["not_collected"]:
+                warn(f"not collected: {m}")
+        return good
 
-    # ── Export ────────────────────────────────────────────────────────────────
-    def export_json(self, data: dict, path: str) -> None:
-        try:
-            out = Path(path)
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(json.dumps(data, indent=2, default=str))
-            ok(f"Exported JSON to: {out}")
-        except Exception as e:
-            fail(f"JSON export failed: {e}")
-
-    def export_html(self, path: str = "") -> None:
-        print_header("HTML Report Export")
-        scans = self.db.fetchall(
-            "SELECT timestamp, total, critical, high, medium, low, trusted, raw_json "
-            "FROM scans ORDER BY timestamp DESC LIMIT 1"
-        )
-        if not scans:
-            fail("No scan data. Run --scan first."); return
-
-        last = scans[0]
-        ts   = last["timestamp"]
-        data = json.loads(last["raw_json"] or "{}")
-        devs = data.get("devices", [])
-
-        out = Path(path) if path else (
-            EXPORT_DIR / f"orisk_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.html"
-        )
-        out.parent.mkdir(parents=True, exist_ok=True)
-
-        RISK_CSS = {
-            "CRITICAL": "border-left:4px solid #ef4444;background:#1f1212",
-            "HIGH":     "border-left:4px solid #f97316;background:#1f1710",
-            "MEDIUM":   "border-left:4px solid #eab308;background:#1a1a0a",
-            "LOW":      "border-left:4px solid #22c55e;background:#0d1a0d",
-            "TRUSTED":  "border-left:4px solid #06b6d4;background:#0a1520",
-        }
-        RISK_BADGE = {
-            "CRITICAL": "#ef4444",
-            "HIGH":     "#f97316",
-            "MEDIUM":   "#eab308",
-            "LOW":      "#22c55e",
-            "TRUSTED":  "#06b6d4",
-        }
-
-        def device_html(d: dict) -> str:
-            level  = d.get("risk_level", "LOW")
-            score  = d.get("risk_score", 0)
-            pct    = score
-            badge_col = RISK_BADGE.get(level, "#fff")
-            card_css  = RISK_CSS.get(level, "")
-            reasons   = "".join(
-                f"<li>{r}</li>" for r in d.get("reasons", [])
-            )
-            mits = "".join(
-                f"<li>{m}</li>" for m in d.get("mitigations", [])
-            )
-            return f"""
-            <div class="device-card" style="{card_css}">
-              <div class="device-header">
-                <span class="device-name">{d.get('description','USB Device')}</span>
-                <span class="badge" style="background:{badge_col}">{level}</span>
-              </div>
-              <div class="device-meta">
-                <span>VID:PID: <b>{d.get('vidpid','?')}</b></span>
-                <span>Manufacturer: <b>{d.get('manufacturer','Unknown')}</b></span>
-                <span>Serial: <b>{d.get('serial','N/A')}</b></span>
-                <span>Fingerprint: <code>{d.get('fingerprint','—')}</code></span>
-              </div>
-              <div class="risk-bar-wrap">
-                <div class="risk-label">Risk Score: {score}/100</div>
-                <div class="risk-bar-bg">
-                  <div class="risk-bar-fill" style="width:{pct}%;background:{badge_col}"></div>
-                </div>
-              </div>
-              <ul class="reasons">{reasons}</ul>
-              {f'<ul class="mits">{mits}</ul>' if mits else ''}
-            </div>"""
-
-        devices_html = "\n".join(device_html(d) for d in devs)
-
-        html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ORisk USB Guardian Report — {ts}</title>
-<style>
-  *{{box-sizing:border-box;margin:0;padding:0}}
-  body{{font-family:'Segoe UI',system-ui,sans-serif;background:#0d0d0d;color:#e2e8f0;padding:2rem}}
-  h1{{font-size:2rem;color:#06b6d4;margin-bottom:.5rem}}
-  .subtitle{{color:#64748b;margin-bottom:2rem}}
-  .summary-grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:1rem;margin-bottom:2rem}}
-  .stat-card{{background:#1e293b;border-radius:.5rem;padding:1rem;text-align:center}}
-  .stat-card .val{{font-size:2rem;font-weight:700}}
-  .stat-card .lbl{{font-size:.75rem;color:#64748b;text-transform:uppercase}}
-  .device-card{{border-radius:.5rem;padding:1.2rem;margin-bottom:1rem}}
-  .device-header{{display:flex;justify-content:space-between;align-items:center;margin-bottom:.75rem}}
-  .device-name{{font-size:1.1rem;font-weight:600}}
-  .badge{{padding:.25rem .75rem;border-radius:999px;font-size:.75rem;font-weight:700;color:#fff}}
-  .device-meta{{display:flex;flex-wrap:wrap;gap:1rem;font-size:.85rem;color:#94a3b8;margin-bottom:.75rem}}
-  .device-meta b{{color:#e2e8f0}}
-  .device-meta code{{background:#1e293b;padding:.1rem .4rem;border-radius:.25rem;font-size:.75rem}}
-  .risk-bar-wrap{{margin-bottom:.75rem}}
-  .risk-label{{font-size:.8rem;color:#94a3b8;margin-bottom:.3rem}}
-  .risk-bar-bg{{background:#1e293b;border-radius:999px;height:8px}}
-  .risk-bar-fill{{height:8px;border-radius:999px;transition:width .3s}}
-  .reasons,.mits{{font-size:.85rem;padding-left:1.25rem;color:#94a3b8;margin-top:.25rem}}
-  .reasons li{{color:#fca5a5}}
-  .mits li{{color:#6ee7b7}}
-  footer{{margin-top:3rem;font-size:.8rem;color:#334155;text-align:center}}
-</style>
-</head>
-<body>
-<h1>ORisk USB Guardian</h1>
-<div class="subtitle">Report generated: {ts} | Profile: {self.cfg.get('profile','workstation')} | Host: {socket.gethostname()}</div>
-<div class="summary-grid">
-  <div class="stat-card"><div class="val" style="color:#e2e8f0">{last['total']}</div><div class="lbl">Total</div></div>
-  <div class="stat-card"><div class="val" style="color:#ef4444">{last['critical']}</div><div class="lbl">Critical</div></div>
-  <div class="stat-card"><div class="val" style="color:#f97316">{last['high']}</div><div class="lbl">High</div></div>
-  <div class="stat-card"><div class="val" style="color:#eab308">{last['medium']}</div><div class="lbl">Medium</div></div>
-  <div class="stat-card"><div class="val" style="color:#22c55e">{last['low']}</div><div class="lbl">Low</div></div>
-  <div class="stat-card"><div class="val" style="color:#06b6d4">{last['trusted']}</div><div class="lbl">Trusted</div></div>
-</div>
-<section>{devices_html}</section>
-<footer>ORisk v{VERSION} — {AUTHOR} — {WEBSITE}</footer>
-</body>
-</html>"""
-
-        out.write_text(html, encoding="utf-8")
-        ok(f"HTML report saved: {out}")
-        print()
-
-    def export_last_scan(self, path: str) -> None:
-        print_header("Export Last Scan")
-        row = self.db.fetchone(
-            "SELECT raw_json, timestamp FROM scans ORDER BY timestamp DESC LIMIT 1"
-        )
+    # ── Export ──
+    def _last_scan(self) -> Optional[Dict[str, Any]]:
+        row = self.db.fetchone("SELECT * FROM scans ORDER BY id DESC LIMIT 1")
         if not row:
-            fail("No scan data. Run --scan first."); return
-        data = json.loads(row["raw_json"] or "{}")
-        data["exported_at"] = stamp()
-        data["scan_timestamp"] = row["timestamp"]
-        self.export_json(data, path)
-        print()
+            fail("No scan data. Run --scan first.")
+            return None
+        last = dict(row)
+        last["devices"] = json.loads(last.pop("raw_json") or "{}").get("devices", [])
+        return last
+
+    def _write(self, path: str, text: str) -> bool:
+        out = Path(path).expanduser()
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text, encoding="utf-8", errors="replace")
+        except OSError as e:
+            fail(f"Not exported: {e}")
+            return False
+        ok(f"Exported to: {out}")
+        return True
+
+    def export_last_scan(self, path: str) -> bool:
+        last = self._last_scan()
+        return bool(last) and self._write(path, json.dumps({"tool": f"ORisk {VERSION}", "exported_at": stamp(), "host": socket.gethostname(), "scan": last}, indent=2, ensure_ascii=False))
+
+    def export_html(self, path: str) -> bool:
+        last = self._last_scan()
+        return bool(last) and self._write(path, scan_page(last, last["devices"], self.cfg["profile"]))
 
     # ── Test detection ────────────────────────────────────────────────────────
     def test_detection(self) -> None:
@@ -707,71 +452,46 @@ class ORiskGuardian:
         info(f"Root     : {'yes' if is_root() else 'no (limited functionality)'}")
         print()
 
-        # Test 1: lsusb
-        section("Test 1 — lsusb availability")
+        section("Test 1 — lsusb (fallback and forensic dump)")
         try:
-            r = subprocess.run(["lsusb"], capture_output=True, text=True, timeout=5)
-            lines = r.stdout.splitlines()
-            ok(f"lsusb available — {len(lines)} lines output")
-            for line in lines[:6]:
-                cprint(f"  │    {line}", C.DIM)
-            if len(lines) > 6:
-                cprint(f"  │    ... and {len(lines)-6} more", C.DIM)
-        except FileNotFoundError:
-            fail("lsusb not found — install usbutils: sudo apt install usbutils")
-        except Exception as e:
-            fail(f"lsusb error: {e}")
+            ok(f"lsusb works — {len(run(['lsusb']).splitlines())} devices, hubs included")
+        except RuntimeError as e:
+            warn(f"{e} — install usbutils: sudo apt install usbutils")
 
-        # Test 2: sysfs
-        section("Test 2 — /sys/bus/usb/devices")
-        sys_path = Path("/sys/bus/usb/devices")
-        if sys_path.exists():
-            items = list(sys_path.iterdir())
-            ok(f"Path exists — {len(items)} entries")
-            for item in sorted(items)[:8]:
-                cprint(f"  │    {item.name}", C.DIM)
+        section(f"Test 2 — {SYS_USB}")
+        if SYS_USB.is_dir():
+            ok("The kernel's list of USB devices is there")
         else:
-            fail("/sys/bus/usb/devices not found (non-Linux system?)")
+            fail("not found: only lsusb is left, without interfaces")
 
-        # Test 3: device detection
-        section("Test 3 — Real Device Detection")
-        devices = self.scanner.scan()
-        ok(f"{len(devices)} real device(s) found")
+        section("Test 3 — Devices")
+        devices = self._devices() or []
+        ok(f"{len(devices)} device(s) besides hubs")
         for dev in devices:
-            print(
-                f"  │    {color(dev.description, C.WHITE)}"
-                f"  {color(dev.vidpid(), C.CYAN)}"
-                f"  {color('['+dev.detection_method+']', C.DIM)}"
-            )
+            print("  │    " + cell(dev.vidpid(), 11, C.CYAN) + cell(dev.description, 36, C.WHITE) + color(", ".join(sorted(functions(dev))) or "no known function", C.DIM))
 
-        # Test 4: count
-        section("Test 4 — Quick USB Count")
-        count = self.scanner.count_nonhub()
-        ok(f"Connected (non-hub): {count}")
+        section("Test 4 — Kernel events")
+        if PlugEvents().sock:
+            ok("The monitor is told at once when something is plugged in")
+        else:
+            warn("Not available here: the monitor looks at intervals")
 
-        # Test 5: blocklist
-        section("Test 5 — Blocklist Check")
-        whitelist = self._get_whitelist()
+        section("Test 5 — Blocklist")
+        known = self.risk_eng.blocklist()
+        ok(f"{len(known)} entries")
         for dev in devices:
-            vp = dev.vidpid().upper()
-            if vp in self.risk_eng._blocklist:
-                desc, sev = self.risk_eng._blocklist[vp]
-                cprint(f"  │  [!] MATCH: {vp} → {desc} ({sev})", C.RED + C.BOLD)
-        bl_count = self.db.fetchone("SELECT COUNT(*) AS n FROM blocklist")
-        cprint(f"  │  Total blocklist entries: {bl_count['n'] if bl_count else '?'}", C.DIM)
+            if dev.vidpid() in known:
+                cprint(f"  │  [!] MATCH: {dev.vidpid()} → {plain(known[dev.vidpid()][0])} ({known[dev.vidpid()][1]})", C.RED + C.BOLD)
 
         # Test 6: DB
         section("Test 6 — Database Connectivity")
-        try:
-            n = self.db.fetchone("SELECT COUNT(*) AS n FROM devices")
-            ok(f"SQLite DB operational — {n['n']} known devices")
-            info(f"DB path: {DB_FILE}")
-        except Exception as e:
-            fail(f"DB error: {e}")
+        n = self.db.fetchone("SELECT COUNT(*) AS n FROM devices")
+        ok(f"SQLite DB operational — {n['n']} known devices")
+        info(f"DB path: {DB_FILE}")
 
         # Test 7: udev (quarantine support)
         section("Test 7 — udev / Quarantine Support")
-        udev = shutil.which("udevadm")
+        udev = shutil.which("udevadm", path=clean_env()["PATH"])
         if udev:
             ok(f"udevadm found: {udev}")
         else:
@@ -796,30 +516,31 @@ class ORiskGuardian:
 
         print(color("  Press Enter to keep current value.\n", C.DIM))
 
-        def ask(prompt: str, key: str, cast=str) -> None:
-            cur = cfg.get(key, "")
-            raw = input(color(f"  {prompt} [{cur}]: ", C.CYAN)).strip()
-            if raw:
-                try:
-                    cfg[key] = cast(raw)
-                except Exception:
-                    warn(f"Invalid value for {key}, keeping '{cur}'")
+        def ask(prompt: str, key: str) -> None:
+            raw = input(color(f"  {prompt} [{cfg[key]}]: ", C.CYAN)).strip()
+            if not raw:
+                return
+            value: Any = "" if raw == "-" else raw
+            if isinstance(cfg[key], bool):
+                value = {"true": True, "yes": True, "1": True, "false": False, "no": False, "0": False}.get(raw.lower(), raw)
+            elif isinstance(cfg[key], int):
+                value = int(raw) if raw.isdigit() else raw
+            if fits(key, value):
+                cfg[key] = value
+            else:
+                warn(f"{key} cannot be '{plain(raw)}', keeping '{cfg[key]}'")
 
         ask("Profile (workstation/server/kiosk)", "profile")
-        ask("Monitor polling interval (seconds)", "monitor_interval", int)
-        ask("Desktop notifications (true/false)", "notify_desktop",
-            lambda x: x.lower() in ("true","1","yes"))
-        ask("Alert sound (true/false)", "alert_sound",
-            lambda x: x.lower() in ("true","1","yes"))
-        ask("Auto-quarantine CRITICAL devices (true/false)", "auto_quarantine",
-            lambda x: x.lower() in ("true","1","yes"))
-        ask("Hook command on CRITICAL (or leave blank)", "hook_on_critical")
-        ask("Hook command on HIGH (or leave blank)", "hook_on_high")
-        ask("Log level (DEBUG/INFO/WARNING)", "log_level")
-
-        save_config(cfg)
-        self.cfg = cfg
-        print()
+        ask("Monitor: also look every … seconds", "monitor_interval")
+        ask("Desktop notifications (true/false)", "notify_desktop")
+        ask("Alert sound (true/false)", "alert_sound")
+        ask("Auto-quarantine CRITICAL devices (true/false)", "auto_quarantine")
+        ask("Hook command on CRITICAL (- for none)", "hook_on_critical")
+        ask("Hook command on HIGH (- for none)", "hook_on_high")
+        if save_config(cfg):
+            self.cfg.clear()
+            self.cfg.update(cfg)
+            self.risk_eng.reload()
 
     # ── Stats ─────────────────────────────────────────────────────────────────
     def show_stats(self) -> None:
@@ -829,13 +550,12 @@ class ORiskGuardian:
         total_scans= self.db.fetchone("SELECT COUNT(*) AS n FROM scans")
         total_evts = self.db.fetchone("SELECT COUNT(*) AS n FROM events")
         wl_count   = self.db.fetchone("SELECT COUNT(*) AS n FROM whitelist")
-        bl_count   = self.db.fetchone("SELECT COUNT(*) AS n FROM blocklist")
         top_risk   = self.db.fetchall(
             "SELECT vidpid,description,risk_level,risk_score FROM devices "
             "ORDER BY risk_score DESC LIMIT 5"
         )
         last_scan  = self.db.fetchone(
-            "SELECT timestamp,total,critical,high FROM scans ORDER BY timestamp DESC LIMIT 1"
+            "SELECT timestamp,total,critical,high FROM scans ORDER BY id DESC LIMIT 1"
         )
 
         section("Database Summary")
@@ -844,10 +564,10 @@ class ORiskGuardian:
             ("Total Scans",      total_scans["n"] if total_scans else 0, C.WHITE),
             ("Total Events",     total_evts["n"]  if total_evts  else 0, C.WHITE),
             ("Whitelisted",      wl_count["n"]    if wl_count    else 0, C.CYAN),
-            ("Blocklist Entries",bl_count["n"]    if bl_count    else 0, C.RED),
+            ("Blocklist Entries",len(self.risk_eng.blocklist()), C.RED),
         ]
         for label, val, clr in stats:
-            print(f"    {color(label+':', C.DIM):<30} {color(str(val), clr)}")
+            print("    " + cell(label + ":", 22, C.DIM) + color(str(val), clr))
 
         if last_scan:
             section("Last Scan")
@@ -859,10 +579,5 @@ class ORiskGuardian:
         if top_risk:
             section("Highest Risk Devices (ever seen)")
             for r in top_risk:
-                badge = risk_badge(r["risk_level"] or "UNKNOWN")
-                print(
-                    f"    {badge}  "
-                    f"{color(r['vidpid'], C.CYAN):<16}"
-                    f"{color(r['description'] or '', C.WHITE)}"
-                )
+                print("    " + risk_badge(r["risk_level"] or "UNKNOWN") + "  " + cell(r["vidpid"], 12, C.CYAN) + color(plain(r["description"] or ""), C.WHITE))
         print()

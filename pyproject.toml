@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orisk"
-version = "1.0"
+version = "2.0.0"
 description = "ORisk — USB Guardian: USB threat protection and forensics for Linux. Deep device analysis (BadUSB / HID emulation / spoofed VID:PID), real-time monitoring, udev-rule quarantine with auto-undo, forensic dumps, a SHA-256 fingerprinted audit log backed by SQLite, a threat-intel feed with built-in blocklist, desktop notifications and alert hooks, multi-profile support and HTML/JSON export"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -21,9 +21,6 @@ classifiers = [
     "Topic :: Security",
     "Topic :: System :: Hardware",
 ]
-
-[project.optional-dependencies]
-full = ["PyYAML", "dbus-python"]
 
 [project.urls]
 Homepage = "https://owlsec.org"

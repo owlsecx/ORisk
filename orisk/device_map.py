@@ -33,9 +33,4 @@ SUSPICIOUS_MANUFACTURERS = [
     "cheap", "clone", "fake", "test", "debug", "prototype",
 ]
 
-HID_KEYWORDS     = ["keyboard", "hid", "input device", "human interface"]
-STORAGE_KEYWORDS = ["storage", "flash", "disk", "drive", "media", "thumb drive"]
-NETWORK_KEYWORDS = ["ethernet", "network", "rndis", "ndis", "cdc ether", "ecm"]
-AUDIO_KEYWORDS   = ["audio", "sound", "speaker", "microphone", "headset", "webcam"]
-HUB_KEYWORDS     = ["hub", "host controller", "root hub", "xhci", "ehci", "ohci", "uhci"]
-HUB_VID_PREFIXES = ["1D6B:", "8087:", "05E3:", "0424:", "0BDA:", "2109:"]
+STORAGE_KEYWORDS = ["storage", "flash", "disk", "drive", "datatraveler", "thumb", "memory stick"]

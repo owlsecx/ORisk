@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, List
+import argparse
+import logging
 import sys
 import tempfile
 
 from .banner import banner
 from .cli_args import build_parser
-from .colour_design_system import C, color, cprint, hline
-from .constants import AUTHOR, CODENAME, CONFIG_BASE, EXPORT_DIR, HOOK_DIR, VERSION, WEBSITE
+from .colour_design_system import C, color, hline
+from .constants import CONFIG_BASE
 from .database import Database
 from .fingerprint import device_fingerprint
 from .guardian import ORiskGuardian
@@ -17,184 +20,113 @@ from .models import USBDevice
 from .privilege import require_root
 from .risk_display import fail, ok, print_header
 from .risk_engine import RiskEngine
-
-# ═══════════════════════════════════════════════════════════════
 # CLI dispatch
 # ═══════════════════════════════════════════════════════════════
 
 
 def run_self_test() -> int:
-    """Offline, sandboxed self-test of the risk engine. No USB access, no root,
-    uses a throwaway SQLite DB under /tmp."""
-    import tempfile, logging as _lg
-    sandbox = Path(tempfile.mkdtemp(prefix="orisk_selftest_"))
-    passed = failed = 0
-    def check(name, cond):
-        nonlocal passed, failed
-        mark = color("[ OK ]", C.GREEN) if cond else color("[FAIL]", C.RED)
-        print(f"  {mark} {name}")
-        if cond: passed += 1
-        else:    failed += 1
-    print_header("ORisk Self-Test  (offline / sandboxed)")
-    logger = _lg.getLogger("orisk-selftest"); logger.addHandler(_lg.NullHandler())
-    try:
-        db  = Database(path=sandbox / "selftest.db")
-        eng = RiskEngine(db, {}, logger)
+    """Gives the risk engine devices with a known answer, in an own temporary database."""
+    results: List[bool] = []
 
-        # Benign storage device -> LOW
-        benign = USBDevice(vid="0781", pid="5567", description="SanDisk Cruzer",
-                           manufacturer="SanDisk", bDeviceClass="08")
-        r1 = eng.analyze(benign, {})
-        check(f"Storage device scored (score={r1.score})", isinstance(r1.score, int) and r1.score >= 0)
+    def check(name: str, good: bool) -> None:
+        results.append(bool(good))
+        print(f"  {color('[ OK ]', C.GREEN) if good else color('[FAIL]', C.RED)} {name}")
 
-        # HID keyboard (BadUSB vector) -> elevated
-        hid = USBDevice(vid="dead", pid="beef",
-                        description="USB Keyboard HID", manufacturer="Unknown",
-                        bDeviceClass="03",
-                        interfaces=[{"name":"if0","class":"03"}])
-        r2 = eng.analyze(hid, {})
-        check(f"HID keyboard flagged (score={r2.score})", r2.score >= 30)
-        check(f"HID scores higher than plain storage ({r2.score} > {r1.score})", r2.score > r1.score)
-        check("HID risk has reasons + mitigations",
-              len(r2.reasons) > 0 and len(r2.mitigations) > 0)
+    def device(name: str, *classes: str, **more: Any) -> USBDevice:
+        d = USBDevice(vid="1234", pid="ABCD", description=name, manufacturer="Maker", serial="S1", bDeviceClass="00",
+                      interfaces=[dict(zip(("bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol"), c.split("/"))) for c in classes])
+        for key, value in more.items():
+            setattr(d, key, value)
+        d.fingerprint = device_fingerprint(d.to_dict())
+        return d
 
-        # Whitelist overrides to TRUSTED
-        r3 = eng.analyze(hid, {"DEAD:BEEF": {"label":"lab-keyboard"}})
-        check("Whitelist forces TRUSTED", r3.level == "TRUSTED" and r3.score == 0)
-
-        # Fingerprint stable + deterministic
-        fp1 = device_fingerprint(benign.to_dict())
-        fp2 = device_fingerprint(benign.to_dict())
-        check("Device fingerprint deterministic", fp1 == fp2 and len(fp1) > 0)
-    except Exception as e:
-        fail(f"Self-test crashed: {e}")
-        failed += 1
-    finally:
-        try:
-            import shutil as _sh; _sh.rmtree(sandbox, ignore_errors=True)
-        except Exception: pass
-
+    print_header("ORisk Self-Test  (devices with a known answer)")
+    with tempfile.TemporaryDirectory(prefix="orisk_selftest_") as folder:
+        db  = Database(path=Path(folder) / "selftest.db")
+        eng = RiskEngine(db, {"profile": "workstation"}, logging.getLogger("orisk-selftest"))
+        level = lambda d, wl=None: eng.analyze(d, wl or {}).level
+        check("an ordinary keyboard is LOW", level(device("Keyboard", "03/01/01", "03/00/00")) == "LOW")
+        check("an ordinary stick is LOW", level(device("Flash Disk", "08/06/50")) == "LOW")
+        check("a stick that can type is at least HIGH", level(device("Flash Disk", "08/06/50", "03/01/01")) in ("HIGH", "CRITICAL"))
+        check("a keyboard that calls itself a stick is CRITICAL", level(device("USB Flash Drive", "03/01/01")) == "CRITICAL")
+        ducky = device("HID", "03/01/01", vid="03EB", pid="2401")
+        check("a known attack device is CRITICAL", level(ducky) == "CRITICAL")
+        check("a whitelisted one is TRUSTED", level(ducky, {"03EB:2401": {"label": "lab"}}) == "TRUSTED")
+        strict = RiskEngine(db, {"profile": "kiosk"}, logging.getLogger("orisk-selftest"))
+        check("the kiosk profile is stricter", strict.analyze(device("Keyboard", "03/01/01"), {}).score > eng.analyze(device("Keyboard", "03/01/01"), {}).score)
+        db.close()
     hline()
-    if failed == 0:
-        ok(f"ALL {passed} CHECKS PASSED — risk engine healthy.")
+    if all(results):
+        ok(f"all {len(results)} checks passed")
         return 0
-    fail(f"{failed} FAILED, {passed} passed.")
+    fail(f"{results.count(False)} of {len(results)} checks failed")
     return 1
 
-def main() -> None:
-    CONFIG_BASE.mkdir(parents=True, exist_ok=True)
-    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    HOOK_DIR.mkdir(parents=True, exist_ok=True)
-
+def dispatch() -> None:
     parser = build_parser()
     args   = parser.parse_args()
 
-    if getattr(args, "self_test", False):
+    actions = [n for n in ("scan", "monitor", "history", "stats", "export_html", "test", "config", "forensic", "whitelist", "blocklist", "quarantine") if getattr(args, n)]
+    if len(actions) > 1 and not (set(actions) == {"scan", "export_html"}):
+        parser.error(f"only one at a time: {', '.join('--' + a.replace('_', '-') for a in actions)}")
+    if (args.add or args.remove) and not set(actions) & {"whitelist", "blocklist", "quarantine"}:
+        parser.error("--add and --remove need --whitelist, --blocklist or --quarantine")
+    if args.add and args.remove:
+        parser.error("either --add or --remove")
+    if args.n < 0:
+        parser.error("-n needs a number of seconds above 0")
+    if args.self_test:
         banner(compact=True)
         sys.exit(run_self_test())
-
-    if args.version:
-        print(f"ORisk USB Guardian v{VERSION} — {CODENAME}")
-        print(f"Author : {AUTHOR}")
-        print(f"Website: {WEBSITE}")
-        sys.exit(0)
-
     if args.help:
         banner()
         _show_help()
-        sys.exit(0)
-
+        return
     banner()
-
-    # No args → interactive menu
-    no_action = not any([
-        args.scan, args.monitor, args.history, args.stats, args.export,
-        getattr(args, "export_html", None), args.test, args.config, args.forensic,
-        args.whitelist, args.blocklist, args.quarantine,
-    ])
-    if no_action:
+    CONFIG_BASE.mkdir(parents=True, exist_ok=True)
+    if not actions and not args.export:
         interactive_menu()
         return
+    sys.exit(_act(ORiskGuardian(verbose=args.verbose, profile=args.profile), args))
 
-    g = ORiskGuardian(verbose=args.verbose, profile=args.profile)
-
-    # ── Whitelist
+def _act(g: ORiskGuardian, args: argparse.Namespace) -> int:
+    """Exit code"""
     if args.whitelist:
         if args.add:
-            g.whitelist_add(args.add, label=args.label, notes=args.notes)
-        elif args.remove:
-            g.whitelist_remove(args.remove)
-        else:
-            g.whitelist_show()
-        return
-
-    # ── Blocklist
-    if args.blocklist:
+            return 0 if g.whitelist_add(args.add, label=args.label, notes=args.notes) else 1
+        if args.remove:
+            return 0 if g.whitelist_remove(args.remove) else 1
+        g.whitelist_show()
+    elif args.blocklist:
         if args.add:
-            g.blocklist_add(args.add, description=args.desc, severity=args.severity)
-        elif args.remove:
-            g.db.execute("DELETE FROM blocklist WHERE vidpid=?", (args.remove.upper(),))
-            ok(f"Removed {args.remove} from blocklist.")
-        else:
-            g.blocklist_show()
-        return
-
-    # ── Quarantine
-    if args.quarantine:
-        require_root("quarantine")
+            return 0 if g.blocklist_add(args.add, description=args.desc, severity=args.severity) else 1
+        if args.remove:
+            return 0 if g.blocklist_remove(args.remove) else 1
+        g.blocklist_show()
+    elif args.quarantine:
+        if args.add or args.remove:
+            require_root("quarantine")
         if args.add:
-            g.quarantine.add(args.add, description=args.desc)
-        elif args.remove:
-            g.quarantine.remove(args.remove)
-        else:
-            qlist = g.quarantine.list_quarantined()
-            if not qlist:
-                cprint("  No quarantined devices.", C.DIM)
-            for vp, info_d in qlist.items():
-                print(f"  {color(vp, C.CYAN)}  {info_d.get('description','')}  {info_d.get('added_at','')}")
-        return
-
-    # ── Scan
-    if args.scan:
-        g.scan(export_path=args.export or "")
-        return
-
-    # ── Monitor
-    if args.monitor:
-        g.monitor(interval=args.n)
-        return
-
-    # ── History
-    if args.history:
+            return 0 if g.quarantine_add(args.add, "" if args.desc == "Custom block" else args.desc) else 1
+        if args.remove:
+            return 0 if g.quarantine.remove(args.remove) else 1
+        g.quarantine_show()
+    elif args.scan:
+        code = g.scan(export_path=args.export or "")
+        return code if not args.export_html or g.export_html(args.export_html) else 1
+    elif args.monitor:
+        return g.monitor(interval=args.n)
+    elif args.history:
         g.show_history()
-        return
-
-    # ── Stats
-    if args.stats:
+    elif args.stats:
         g.show_stats()
-        return
-
-    # ── Export
-    if args.export:
-        g.export_last_scan(args.export)
-        return
-
-    # ── Export HTML
-    if getattr(args, "export_html", None):
-        g.export_html(args.export_html)
-        return
-
-    # ── Forensic
-    if args.forensic:
-        g.forensic_device(args.forensic)
-        return
-
-    # ── Test
-    if args.test:
+    elif args.forensic:
+        return 0 if g.forensic_device(args.forensic) else 1
+    elif args.test:
         g.test_detection()
-        return
-
-    # ── Config
-    if args.config:
+    elif args.config:
         g.config_wizard()
-        return
+    else:
+        good = not args.export or g.export_last_scan(args.export)
+        return 0 if (not args.export_html or g.export_html(args.export_html)) and good else 1
+    return 0

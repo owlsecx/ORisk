@@ -1,178 +1,128 @@
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
-import logging.handlers
+from typing import Any, Dict, List, Set, Tuple
+import logging
 
 from .database import Database
-from .device_map import AUDIO_KEYWORDS, HID_KEYWORDS, NETWORK_KEYWORDS, STORAGE_KEYWORDS, SUSPICIOUS_MANUFACTURERS
+from .device_map import STORAGE_KEYWORDS
 from .models import RiskResult, USBDevice
-from .threat_intel import BUILTIN_BLOCKLIST
-
-# ═══════════════════════════════════════════════════════════════
+from .threat_intel import BUILTIN_BLOCKLIST, checked, local_feed
 # Risk engine
-# ═══════════════════════════════════════════════════════════════
 
+_BUMP = {"CRITICAL": 80, "HIGH": 55, "MEDIUM": 35, "LOW": 10}
+
+# how much stricter a profile is with input, storage and network devices nobody has whitelisted
+_PROFILE = {"workstation": 0, "server": 20, "kiosk": 35}
+
+def functions(device: USBDevice) -> Set[str]:
+    """What the device can do, by its interfaces, not by its name."""
+    found = set()
+    for i in device.interfaces or [{"bInterfaceClass": device.bDeviceClass, "bInterfaceSubClass": device.bDeviceSubClass, "bInterfaceProtocol": ""}]:
+        kind = (i.get("bInterfaceClass", ""), i.get("bInterfaceSubClass", ""), i.get("bInterfaceProtocol", ""))
+        if kind[0] == "03":
+            found.add("input")
+            if kind[2] == "01":
+                found.add("keyboard")
+        elif kind[0] == "08":
+            found.add("storage")
+        elif kind[0] == "02" and kind[1] in ("06", "0d", "0e") or kind == ("e0", "01", "03") or kind == ("ef", "04", "01"):
+            found.add("network")
+        elif kind[0] == "02":
+            found.add("serial")
+        elif kind[0] == "e0":
+            found.add("wireless")
+        elif kind[0] in ("01", "0e"):
+            found.add("audio/video")
+        elif kind[0] == "ff":
+            found.add("vendor-specific")
+            # network adapters of these kinds have no standard class
+            if i.get("driver") in ("asix", "ax88179_178a", "r8152", "smsc75xx", "smsc95xx", "dm9601", "cdc_ncm", "rndis_host", "aqc111") or "wifi" in device.description.lower() or "802.11" in device.description:
+                found.add("network")
+    return found
 
 class RiskEngine:
 
-    def __init__(self, db: Database, config: dict, logger: logging.Logger):
-        self.db     = db
-        self.cfg    = config
-        self.log    = logger
-        # merge built-in + DB blocklist + config extra
-        self._blocklist: Dict[str, Tuple[str, str]] = dict(BUILTIN_BLOCKLIST)
-        self._load_db_blocklist()
-        extra = self.cfg.get("blocklist_extra", {})
-        if isinstance(extra, dict):
-            for k, v in extra.items():
-                if isinstance(v, (list, tuple)) and len(v) == 2:
-                    self._blocklist[k.upper()] = tuple(v)
+    def __init__(self, db: Database, config: Dict[str, Any], logger: logging.Logger):
+        self.db   = db
+        self.cfg  = config
+        self.log  = logger
+        self.problems: List[str] = []
+        self._blocklist: Dict[str, Tuple[str, str]] = {}
+        self.reload()
 
-    def _load_db_blocklist(self) -> None:
-        try:
-            rows = self.db.fetchall("SELECT vidpid, description, severity FROM blocklist")
-            for row in rows:
-                self._blocklist[row["vidpid"].upper()] = (
-                    row["description"], row["severity"]
-                )
-        except Exception:
-            pass
+    def reload(self) -> None:
+        """Built-in IDs, the local feed, the settings, then what was entered here."""
+        self.problems = []
+        merged = dict(BUILTIN_BLOCKLIST)
+        merged.update(local_feed(self.problems))
+        merged.update(checked(self.cfg.get("blocklist_extra") or {}, self.problems, "blocklist_extra"))
+        for row in self.db.fetchall("SELECT vidpid, description, severity FROM blocklist WHERE source = 'user'"):
+            if row["severity"] == "OFF":        # taken off by the user
+                merged.pop(row["vidpid"], None)
+            else:
+                merged[row["vidpid"]] = (row["description"] or "", row["severity"])
+        self._blocklist = merged
 
-    def analyze(self, device: USBDevice, whitelist: dict) -> RiskResult:
-        score    = 0
-        reasons  = []
-        mits     = []
-        vidpid   = device.vidpid().upper()
-        desc     = device.description.lower()
-        mfr      = device.manufacturer.lower().strip()
+    def blocklist(self) -> Dict[str, Tuple[str, str]]:
+        return dict(self._blocklist)
 
-        # ── 1. Whitelist ─────────────────────────────────────────────────────
+    def analyze(self, device: USBDevice, whitelist: Dict[str, Any]) -> RiskResult:
+        vidpid = device.vidpid().upper()
+        listed = self._blocklist.get(vidpid)
         if vidpid in whitelist:
-            label = whitelist[vidpid].get("label", "user-trusted")
-            return RiskResult(
-                score=0, level="TRUSTED",
-                reasons=[f"Whitelisted — {label}"],
-                device_id=device.uid(), vidpid=vidpid,
-                fingerprint=device.fingerprint,
-            )
+            return RiskResult(score=0, level="TRUSTED", reasons=[f"Whitelisted — {whitelist[vidpid].get('label', 'user-trusted')}"],
+                              device_id=device.uid(), vidpid=vidpid, fingerprint=device.fingerprint)
+        score = 0
+        reasons: List[str] = []
+        mits:    List[str] = []
 
-        # ── 2. Blocklist ─────────────────────────────────────────────────────
-        if vidpid in self._blocklist:
-            bl_desc, bl_sev = self._blocklist[vidpid]
-            bump = 80 if bl_sev == "CRITICAL" else 60
-            score += bump
-            reasons.append(f"Blocklisted: {bl_desc} [{bl_sev}]")
-            mits.append("Physically remove device immediately")
-            mits.append("Check system for unauthorized scripts/payloads")
+        def add(points: int, why: str, *what_to_do: str) -> None:
+            nonlocal score
+            score += points
+            reasons.append(f"{why}  (+{points})")
+            mits.extend(what_to_do)
 
-        # ── 3. HID (BadUSB) ─────────────────────────────────────────────────
-        has_hid = any(k in desc for k in HID_KEYWORDS)
-        if has_hid:
-            score += 35
-            reasons.append("HID device — potential BadUSB keystroke injection vector")
-            mits.append("Verify device origin before trusting HID input")
+        can  = functions(device)
+        name = f"{device.description} {device.manufacturer}".lower()
+        if listed:
+            add(_BUMP[listed[1]], f"Known ID: {listed[0]} [{listed[1]}]", "Find out who plugged it in and what for")
 
-        # ── 4. HID via interface class ────────────────────────────────────────
-        for iface in device.interfaces:
-            cls = iface.get("bInterfaceClass", "").lower()
-            if cls == "03":
-                score += 20
-                reasons.append(f"Interface {iface['name']}: Class 03 (HID)")
-                break
+        # one device that does things which do not belong together
+        looks_like_storage = any(k in name for k in STORAGE_KEYWORDS)
+        if "input" in can and looks_like_storage and "storage" not in can:
+            add(65, "Calls itself a storage device, but has no storage and can type", "Unplug it: this is how a BadUSB stick behaves")
+        elif {"keyboard", "storage"} <= can:
+            add(45, "Keyboard and storage in one device — usual for BadUSB, rare otherwise", "Make sure you know why this device has a keyboard")
+        if {"keyboard", "network"} <= can:
+            add(45, "Keyboard and network card in one device", "Make sure you know why this device has a keyboard")
+        if {"keyboard", "serial"} <= can and not listed:
+            add(20, "Keyboard and serial port in one device — usual for programmable boards")
+        if "keyboard" in can:
+            add(5, "Can type like a keyboard")
+        if "network" in can:
+            add(20, "Network adapter — could take over the network traffic", "Check that no new default route or DNS server appeared")
+        if "storage" in can:
+            add(5, "Storage — data can leave or enter with it")
+            if device.serial == "N/A":
+                add(5, "Storage device without a serial number")
+        if "wireless" in can:
+            add(5, "Radio (Bluetooth or similar)")
+        if device.manufacturer.strip().lower() in ("unknown", "generic", ""):
+            add(5, "Names no manufacturer")
+        if "input" in can and device.speed.isdigit() and int(device.speed) >= 5000 and can <= {"input", "keyboard"}:
+            add(10, f"Input device at {device.speed} Mbit/s — a keyboard has no use for that")
 
-        # ── 5. Mass Storage ───────────────────────────────────────────────────
-        has_storage = any(k in desc for k in STORAGE_KEYWORDS)
-        if has_storage:
-            score += 15
-            reasons.append("USB mass storage — potential data exfiltration vector")
+        seen = self.db.fetchone("SELECT seen_count FROM devices WHERE fingerprint = ?", (device.fingerprint,))
+        if not seen:
+            add(10, "Seen for the first time on this system")
 
-        # ── 6. Composite HID + Storage ────────────────────────────────────────
-        if has_hid and has_storage:
-            score += 25
-            reasons.append("Composite HID+Storage — BadUSB signature combo")
-            mits.append("CRITICAL: Combined HID/Storage is a classic attack pattern")
+        strict = _PROFILE.get(self.cfg.get("profile", "workstation"), 0)
+        if strict and can & {"input", "storage", "network"}:
+            add(strict, f"Profile '{self.cfg['profile']}': such devices need to be whitelisted", "Whitelist it if it belongs here")
 
-        # ── 7. Network Adapter ────────────────────────────────────────────────
-        if any(k in desc for k in NETWORK_KEYWORDS):
-            score += 25
-            reasons.append("USB network adapter — MITM / rogue gateway risk")
-            mits.append("Verify adapter against known-good hardware inventory")
-
-        # ── 8. Audio / Webcam (potential exfil) ──────────────────────────────
-        if any(k in desc for k in AUDIO_KEYWORDS) and "Unknown" in device.manufacturer:
-            score += 10
-            reasons.append("Unverified audio/video device — surveillance risk")
-
-        # ── 9. Device class from sysfs ────────────────────────────────────────
-        dev_class = device.bDeviceClass.strip().lower()
-        if dev_class == "00":
-            score += 10
-            reasons.append(
-                "Class 00: Defined at interface level (multi-interface/composite)"
-            )
-        elif dev_class == "e0":
-            score += 15
-            reasons.append("Class E0: Wireless controller — Bluetooth/RF risk")
-        elif dev_class == "ff":
-            score += 10
-            reasons.append("Class FF: Vendor-specific class — no standard validation")
-
-        # ── 10. Suspicious manufacturer ───────────────────────────────────────
-        if not mfr or any(mfr == s for s in SUSPICIOUS_MANUFACTURERS):
-            score += 15
-            reasons.append("Unverifiable or missing manufacturer string")
-
-        # ── 11. First-time device ─────────────────────────────────────────────
-        existing = self.db.fetchone(
-            "SELECT seen_count FROM devices WHERE fingerprint=?",
-            (device.fingerprint,)
-        )
-        if not existing:
-            score += 15
-            reasons.append("First time this device has been seen on this system")
-        elif existing["seen_count"] == 1:
-            score += 5
-            reasons.append("Seen only once before on this system")
-
-        # ── 12. No serial ─────────────────────────────────────────────────────
-        if device.serial in ("N/A", "Unknown", "", "0000000"):
-            score += 5
-            reasons.append("No serial number — device may be cloned or emulated")
-
-        # ── 13. Speed anomaly (HID on SuperSpeed) ─────────────────────────────
-        if has_hid and device.speed not in ("", "Unknown", "1.5", "12"):
-            score += 5
-            reasons.append(f"HID device on unusual speed ({device.speed} Mbps)")
-
-        score = max(0, min(100, score))
-
-        if   score >= 70: level = "CRITICAL"
-        elif score >= 50: level = "HIGH"
-        elif score >= 30: level = "MEDIUM"
-        else:             level = "LOW"
-
-        if not mits:
-            mits = self._default_mitigations(level)
-
-        return RiskResult(
-            score=score, level=level, reasons=reasons,
-            device_id=device.uid(), vidpid=vidpid,
-            mitigations=mits, fingerprint=device.fingerprint,
-        )
-
-    @staticmethod
-    def _default_mitigations(level: str) -> List[str]:
-        if level == "CRITICAL":
-            return [
-                "Remove device immediately",
-                "Audit system for unauthorized processes/scripts",
-                "Check bash history and cron jobs",
-            ]
-        elif level == "HIGH":
-            return [
-                "Investigate device origin before use",
-                "Do not plug into production systems",
-            ]
-        elif level == "MEDIUM":
-            return ["Monitor device closely", "Whitelist only if trusted"]
-        return ["Device appears safe — use normally"]
+        score = min(100, score)
+        level = "CRITICAL" if score >= 70 else "HIGH" if score >= 50 else "MEDIUM" if score >= 30 else "LOW"
+        if not mits and level != "LOW":
+            mits = ["Check where the device comes from before you use it"]
+        return RiskResult(score=score, level=level, reasons=reasons or ["Nothing unusual"], device_id=device.uid(), vidpid=vidpid,
+                          mitigations=list(dict.fromkeys(mits)), fingerprint=device.fingerprint)

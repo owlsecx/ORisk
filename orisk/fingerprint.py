@@ -15,5 +15,5 @@ def device_fingerprint(device: dict) -> str:
         device.get("manufacturer", ""),
         device.get("description", ""),
     ]
-    raw = ":".join(parts).encode("utf-8")
+    raw = "\0".join(parts).encode("utf-8", "surrogateescape")
     return hashlib.sha256(raw).hexdigest()[:16]

@@ -41,6 +41,14 @@ def color(text: str, clr: str) -> str:
         return str(text)
     return f"{clr}{text}{C.RESET}"
 
+def plain(text) -> str:
+    """A device names itself; the name may hold characters that change the terminal."""
+    return "".join(ch if ch.isprintable() else "?" for ch in str(text))
+
+def cell(text, width: int, clr: str = "") -> str:
+    """Padded first, then coloured: colour codes have a length too."""
+    return color(plain(text)[:width].ljust(width), clr)
+
 def cprint(text: str, clr: str = C.WHITE, end: str = "\n") -> None:
     print(color(text, clr), end=end)
 
@@ -48,7 +56,7 @@ def cprint(text: str, clr: str = C.WHITE, end: str = "\n") -> None:
 def term_width() -> int:
     try:
         return os.get_terminal_size().columns
-    except Exception:
+    except OSError:
         return 80
 
 def hline(char: str = "─", clr: str = C.CYAN) -> None:

@@ -2,82 +2,70 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 import json
-import subprocess
 
 from .constants import EXPORT_DIR
 from .logging_setup import stamp
 from .models import USBDevice
-from .risk_display import ok
-
-# ═══════════════════════════════════════════════════════════════
+from .page import write_page
+from .risk_display import fail, ok
+from .runner import run
+from .sysfs import read_attr
 # Forensic dump
-# ═══════════════════════════════════════════════════════════════
-
 
 class ForensicDump:
     """Collects deep device forensics from sysfs and lsusb -v."""
 
-    def collect(self, device: USBDevice) -> dict:
-        dump = {
-            "collected_at": stamp(),
-            "fingerprint":  device.fingerprint,
-            "vidpid":       device.vidpid(),
-            "description":  device.description,
-            "sysfs_tree":   self._sysfs_tree(device),
-            "lsusb_verbose":self._lsusb_verbose(device),
-            "dmesg_entries":self._dmesg_usb(device),
-            "interfaces":   device.interfaces,
+    def collect(self, device: USBDevice) -> Dict[str, Any]:
+        missing: List[str] = []
+
+        def ask(what: str, cmd: List[str]) -> str:
+            try:
+                return run(cmd)
+            except RuntimeError as e:
+                missing.append(f"{what}: {e}")
+                return ""
+
+        path = Path(device.path) if device.path else None
+        tree, raw = {}, ""
+        if path:
+            tree = {a.name: read_attr(a) for a in sorted(path.iterdir()) if a.is_file() and a.name != "descriptors"}
+            try:
+                raw = (path / "descriptors").read_bytes().hex(" ")
+            except OSError as e:
+                missing.append(f"descriptors: {e.strerror or e}")
+        messages = [line for line in ask("kernel messages", ["dmesg"]).splitlines()
+                    if path and f"usb {path.name}:" in line or f"idvendor={device.vid.lower()}, idproduct={device.pid.lower()}" in line.lower()]
+        return {
+            "collected_at":  stamp(),
+            "fingerprint":   device.fingerprint,
+            "vidpid":        device.vidpid(),
+            "description":   device.description,
+            "manufacturer":  device.manufacturer,
+            "serial":        device.serial,
+            "port":          device.port,
+            "interfaces":    device.interfaces,
+            "sysfs_tree":    tree,
+            "descriptors":   raw,
+            "lsusb_verbose": ask("lsusb", ["lsusb", "-d", f"{device.vid.lower()}:{device.pid.lower()}", "-v"]).splitlines(),
+            "dmesg_entries": messages,
+            "not_collected": missing,
         }
-        return dump
 
-    def _sysfs_tree(self, device: USBDevice) -> dict:
-        if not device.path:
-            return {}
-        p = Path(device.path)
-        tree = {}
-        if not p.exists():
-            return {}
-        for attr in p.iterdir():
-            if attr.is_file():
-                try:
-                    content = attr.read_text().strip()
-                    tree[attr.name] = content[:256]
-                except Exception:
-                    pass
-        return tree
-
-    def _lsusb_verbose(self, device: USBDevice) -> str:
+    def save(self, dump: Dict[str, Any], path: Optional[Path] = None) -> Optional[Path]:
+        """JSON and a page beside it; None if they cannot be written."""
+        base = path or EXPORT_DIR / f"forensic_{dump['fingerprint']}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        out, n = base, 1
+        while out.exists():
+            n += 1
+            out = base.with_name(f"{base.stem}_{n}{base.suffix}")
         try:
-            r = subprocess.run(
-                ["lsusb", "-d", f"{device.vid.lower()}:{device.pid.lower()}", "-v"],
-                capture_output=True, text=True, timeout=10,
-            )
-            return r.stdout[:8192]
-        except Exception:
-            return ""
-
-    def _dmesg_usb(self, device: USBDevice) -> List[str]:
-        try:
-            r = subprocess.run(
-                ["dmesg", "--notime"],
-                capture_output=True, text=True, timeout=5,
-            )
-            keyword = f"{device.vid.lower()}:{device.pid.lower()}"
-            lines = [
-                l for l in r.stdout.splitlines()
-                if keyword in l.lower() or "usb" in l.lower()
-            ]
-            return lines[-30:]
-        except Exception:
-            return []
-
-    def save(self, dump: dict, path: Optional[Path] = None) -> Path:
-        ts  = datetime.now().strftime("%Y%m%d_%H%M%S")
-        fp  = dump.get("fingerprint", "unknown")
-        out = path or (EXPORT_DIR / f"forensic_{fp}_{ts}.json")
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(dump, indent=2, default=str))
-        ok(f"Forensic dump saved: {out}")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(dump, indent=2, ensure_ascii=False), encoding="utf-8", errors="replace")
+            write_page(out.with_suffix(".html"), f"Forensic dump of {dump['vidpid']}", dump)
+        except OSError as e:
+            fail(f"Forensic dump not saved: {e}")
+            return None
+        ok(f"Forensic dump saved: {out} (and .html)")
         return out

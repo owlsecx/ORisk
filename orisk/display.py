@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from .colour_design_system import C, color, cprint
+from .colour_design_system import C, cell, color, cprint, plain
 from .device_map import USB_CLASS_MAP
 from .models import RiskResult, USBDevice
 from .risk_display import RISK_COLORS, risk_badge, risk_bar, section
@@ -40,7 +40,7 @@ class DisplayEngine:
         rows.append(("Fingerprint ", device.fingerprint or "—",  C.DIM))
 
         for label, value, vc in rows:
-            print(f"    {color(label + ' :', C.CYAN)} {color(value, vc)}")
+            print(f"    {color(label + ' :', C.CYAN)} {color(plain(value), vc)}")
 
         if device.interfaces:
             iface_classes = set()
@@ -58,13 +58,13 @@ class DisplayEngine:
             print(f"    {color('Risk Factors :', C.CYAN)}")
             for r in risk.reasons:
                 if level == "TRUSTED":
-                    cprint(f"      ✔ {r}", C.GREEN)
+                    cprint(f"      ✔ {plain(r)}", C.GREEN)
                 elif level in ("CRITICAL", "HIGH"):
-                    cprint(f"      ✘ {r}", C.RED)
+                    cprint(f"      ✘ {plain(r)}", C.RED)
                 elif level == "MEDIUM":
-                    cprint(f"      ! {r}", C.YELLOW)
+                    cprint(f"      ! {plain(r)}", C.YELLOW)
                 else:
-                    cprint(f"      • {r}", C.DIM)
+                    cprint(f"      • {plain(r)}", C.DIM)
 
         if risk.mitigations:
             print(f"    {color('Mitigation   :', C.CYAN)}")
@@ -73,11 +73,11 @@ class DisplayEngine:
 
         print()
         rec_map = {
-            "CRITICAL": (C.RED   + C.BOLD, "[!!!] CRITICAL",  "Remove device NOW. Investigate system immediately."),
-            "HIGH":     (C.ORANGE+ C.BOLD, "[!]   HIGH",      "Do not trust. Investigate before use."),
-            "MEDIUM":   (C.YELLOW+ C.BOLD, "[~]   MEDIUM",    "Monitor. Whitelist only after verification."),
+            "CRITICAL": (C.RED   + C.BOLD, "[!!!] CRITICAL",  "Unplug it and find out what it is."),
+            "HIGH":     (C.ORANGE+ C.BOLD, "[!]   HIGH",      "Find out what it is before you use it."),
+            "MEDIUM":   (C.YELLOW+ C.BOLD, "[~]   MEDIUM",    "Check it; whitelist it if it is yours."),
             "TRUSTED":  (C.CYAN  + C.BOLD, "[✔]   TRUSTED",   "Device is whitelisted."),
-            "LOW":      (C.GREEN + C.BOLD, "[✔]   LOW",       "Device appears safe."),
+            "LOW":      (C.GREEN + C.BOLD, "[✔]   LOW",       "Nothing suspicious."),
         }
         clr, tag, msg = rec_map.get(level, (C.WHITE, "[?]", "Unknown risk."))
         print(f"    {color(tag+':', clr)} {color(msg, C.WHITE)}")
@@ -97,5 +97,5 @@ class DisplayEngine:
         if duration:
             rows.append(("Duration", duration, C.DIM))
         for label, val, clr in rows:
-            print(f"    {color(label+' :', C.CYAN):<28} {color(val, clr)}")
+            print(f"    {cell(label + ' :', 16, C.CYAN)} {color(val, clr)}")
         print()

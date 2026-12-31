@@ -29,7 +29,7 @@ class USBDevice:
         return f"{self.vid}:{self.pid}"
 
     def uid(self) -> str:
-        return f"{self.vid}:{self.pid}:{self.serial}"
+        return f"{self.vid}:{self.pid}:{self.serial}:{self.port}"
 
     def to_dict(self) -> dict:
         return asdict(self)
